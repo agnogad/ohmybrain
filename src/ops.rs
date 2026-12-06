@@ -235,6 +235,7 @@ pub fn doctor_report(root: &Path, snapshot: &BrainSnapshot) -> Result<DoctorRepo
         for (name, rel) in [
             ("Claude Code", ".claude.json"),
             ("Gemini CLI", ".gemini/settings.json"),
+            ("Antigravity CLI", ".gemini/antigravity-cli/settings.json"),
             ("Antigravity", ".gemini/antigravity/mcp_config.json"),
             ("Cursor", ".cursor/mcp.json"),
             ("Windsurf", ".codeium/windsurf/mcp_config.json"),

@@ -159,6 +159,16 @@ pub fn run_setup(vault_root: &Path, lang: &str) -> Result<(), String> {
                 Err(e) => eprintln!("[WARN] Skipped {}: {}", codex_toml.display(), e),
             }
         }
+
+        // 4. Register MCP server in Antigravity CLI (`agy mcp add`) if `agy` is available
+        if let Ok(out) = std::process::Command::new("agy")
+            .args(["mcp", "add", "ohmybrain", "--", &exe, "--root", &vault_str, "mcp"])
+            .output()
+        {
+            if out.status.success() {
+                println!("[OK] MCP registered -> Antigravity CLI (agy mcp)");
+            }
+        }
     }
 
     println!("\nSetup complete! Start 3D Cortex with:\n  \"{}\" --root \"{}\" serve", exe, vault_str);
