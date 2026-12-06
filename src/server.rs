@@ -15,6 +15,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use chrono::Utc;
 use futures::stream::Stream;
+use notify::{EventKind, RecursiveMode, Watcher};
 use rust_embed::RustEmbed;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -572,13 +573,46 @@ pub async fn serve(root: PathBuf, web_dir: Option<PathBuf>, port: u16) -> Result
         recent_synapses: Arc::new(Mutex::new(VecDeque::new())),
     };
 
-    // Background incremental watcher: detects external edits (Obsidian/editor) every 2s
+    // OS-native filesystem watcher (inotify / FSEvents / ReadDirectoryChangesW) with 150ms debounce
     let watch_root = root.clone();
     let watch_tx = tx.clone();
+    let (fs_tx, mut fs_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+
+    let mut watcher_guard = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        if let Ok(ev) = res {
+            let dominated_by_noise = ev.paths.iter().all(|p| {
+                let s = p.to_string_lossy();
+                s.contains("/.ohmybrain")
+                    || s.contains("\\.ohmybrain")
+                    || s.contains("/.git")
+                    || s.contains("\\.git")
+                    || s.contains("/target")
+            });
+            if dominated_by_noise {
+                return;
+            }
+            let relevant_ext = ev.paths.iter().any(|p| {
+                p.extension().and_then(|e| e.to_str()) == Some("md")
+                    || p.file_name().and_then(|n| n.to_str()) == Some("brain.config.json")
+            });
+            let relevant_kind = !matches!(ev.kind, EventKind::Access(_));
+            if relevant_ext && relevant_kind {
+                let _ = fs_tx.send(());
+            }
+        }
+    })
+    .ok();
+
+    if let Some(ref mut w) = watcher_guard {
+        let _ = w.watch(&watch_root, RecursiveMode::Recursive);
+    }
+
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
-        loop {
-            interval.tick().await;
+        let _keep_watcher = watcher_guard;
+        while fs_rx.recv().await.is_some() {
+            // Debounce rapid bursts (e.g. editor temp write + rename)
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            while fs_rx.try_recv().is_ok() {}
             let r = watch_root.clone();
             if let Ok(Ok((upd, _, rem))) = tokio::task::spawn_blocking(move || sync_vault(&r)).await {
                 if upd > 0 || rem > 0 {

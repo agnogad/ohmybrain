@@ -28,7 +28,7 @@
 | **Privacy & Rejection Isolation** | All files exposed equally | **`visibility: private` / `untrusted` & `validity: rejected` exclusion** from FTS5, search & context |
 | **Concurrency Safety** | Silent overwrites | **SHA-256 optimistic locking** (`edit` & Web UI) + **revision-tracked tasks** (`--evidence-ref`) |
 | **Session Continuity** | Unverified chat summaries | **Idempotent `receipt` & `recap`** + **`feedback`** retrieval tuning (`ok`/`wrong`/`stale`) |
-| **Live Sync** | Manual restart/refresh | **2s background incremental watcher** -> automatic SSE `brain-updated` to 3D Cortex |
+| **Live Sync** | Manual restart/refresh | **OS-native `notify` watcher** (inotify/FSEvents/Win32, 0 polling) -> SSE `brain-updated` |
 | **Decision Lifecycle** | Stale rules linger unnoticed | **`[ACTIVE]` / `[HYPOTHESIS]` / `[SUPERSEDED]` / `[REJECTED]`** tracking + **0–100 Anti-Rot `lint`** |
 | **Agent Integration** | Manual copy-paste | **Built-in Stdio MCP Server** (6 tools) with **Live SSE Synapse** pulses |
 | **Self-Updating** | Manual git pull | **`ohmybrain update`** (GitHub Releases + SHA-256 verification) |
