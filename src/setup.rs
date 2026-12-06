@@ -55,6 +55,112 @@ fn merge_json_mcp(cfg_path: &Path, exe: &str, vault_str: &str) -> Result<bool, S
     Ok(true)
 }
 
+fn merge_opencode_mcp(cfg_path: &Path, exe: &str, vault_str: &str) -> Result<bool, String> {
+    let mut root_val: Value = if cfg_path.exists() {
+        let raw = fs::read_to_string(cfg_path).map_err(|e| e.to_string())?;
+        if raw.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(&raw).map_err(|e| format!("JSON parse error in {}: {}", cfg_path.display(), e))?
+        }
+    } else {
+        json!({})
+    };
+
+    let Some(obj) = root_val.as_object_mut() else {
+        return Err(format!("{} is not a JSON object", cfg_path.display()));
+    };
+    let mcp = obj.entry("mcp").or_insert_with(|| json!({}));
+    let Some(mcp_obj) = mcp.as_object_mut() else {
+        return Err(format!("mcp in {} is not an object", cfg_path.display()));
+    };
+    let servers = mcp_obj.entry("servers").or_insert_with(|| json!({}));
+    let Some(servers_obj) = servers.as_object_mut() else {
+        return Err(format!("mcp.servers in {} is not an object", cfg_path.display()));
+    };
+
+    servers_obj.insert(
+        "ohmybrain".to_string(),
+        json!({
+            "type": "local",
+            "command": [exe, "--root", vault_str, "mcp"]
+        }),
+    );
+
+    let pretty = serde_json::to_string_pretty(&root_val).map_err(|e| e.to_string())?;
+    fs::write(cfg_path, format!("{}\n", pretty)).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+fn write_opencode_plugin(plugin_path: &Path, exe: &str, vault_str: &str) -> Result<(), String> {
+    let exe_js = serde_json::to_string(exe).unwrap_or_else(|_| "\"ohmybrain\"".into());
+    let vault_js = serde_json::to_string(vault_str).unwrap_or_else(|_| "\".\"".into());
+    let js = format!(
+        r#"// ohmybrain: OpenCode 1.x & 2.x proactive context hook plugin
+import {{ execFile }} from "node:child_process";
+
+const EXE = {exe_js};
+const VAULT = {vault_js};
+const TIMEOUT = process.platform === "win32" ? 15000 : 5000;
+
+function fetchContext() {{
+  return new Promise((resolve) => {{
+    try {{
+      execFile(
+        EXE,
+        ["--root", VAULT, "hook", "session-start"],
+        {{ timeout: TIMEOUT, maxBuffer: 2 * 1024 * 1024, windowsHide: true }},
+        (err, stdout) => {{
+          resolve(err ? "" : String(stdout || "").trim());
+        }}
+      );
+    }} catch {{
+      resolve("");
+    }}
+  }});
+}}
+
+async function OhMyBrain1x() {{
+  let cached = null;
+  return {{
+    "experimental.chat.system.transform": async (_input, output) => {{
+      if (cached === null) cached = await fetchContext();
+      if (cached && Array.isArray(output?.system)) output.system.push(cached);
+    }},
+  }};
+}}
+
+async function setup(ctx) {{
+  const cache = new Map();
+  const ensure = async (id) => {{
+    if (!id || cache.has(id)) return;
+    cache.set(id, await fetchContext());
+  }};
+  try {{
+    await ctx.session.hook("prompt", async (ev) => {{
+      await ensure(ev?.sessionID);
+    }});
+  }} catch {{}}
+  try {{
+    await ctx.session.hook("context", async (ev) => {{
+      const txt = cache.get(ev?.sessionID);
+      if (txt && Array.isArray(ev?.system)) {{
+        ev.system.push({{ type: "text", text: txt }});
+      }}
+    }});
+  }} catch {{}}
+  return async () => {{ cache.clear(); }};
+}}
+
+export default {{ id: "ohmybrain", server: OhMyBrain1x, setup }};
+"#
+    );
+    if let Some(p) = plugin_path.parent() {
+        fs::create_dir_all(p).map_err(|e| e.to_string())?;
+    }
+    fs::write(plugin_path, js).map_err(|e| e.to_string())
+}
+
 fn merge_codex_toml(cfg_path: &Path, exe: &str, vault_str: &str) -> Result<bool, String> {
     if !cfg_path.exists() {
         return Ok(false);
@@ -256,6 +362,33 @@ pub fn run_setup(vault_root: &Path, lang: &str) -> Result<(), String> {
             let hp = home.join(hook_rel);
             if let Ok(true) = merge_session_start_hook(&hp, &exe, &vault_str) {
                 println!("[OK] SessionStart hook -> {}", hp.display());
+            }
+        }
+
+        // 7. Full OpenCode integration (skill, MCP, AGENTS.md rule, plugin hook)
+        let oc_dir = home.join(".config/opencode");
+        if oc_dir.exists() {
+            let oc_skill_dir = oc_dir.join("skills/ohmybrain");
+            if fs::create_dir_all(&oc_skill_dir).is_ok() {
+                let dest = oc_skill_dir.join("SKILL.md");
+                if fs::write(&dest, skill_md).is_ok() {
+                    println!("[OK] OpenCode skill -> {}", dest.display());
+                }
+            }
+            let oc_json = oc_dir.join("opencode.json");
+            match merge_opencode_mcp(&oc_json, &exe, &vault_str) {
+                Ok(true) => println!("[OK] OpenCode MCP -> {}", oc_json.display()),
+                Ok(false) => {}
+                Err(e) => eprintln!("[WARN] OpenCode MCP: {}", e),
+            }
+            let oc_agents = oc_dir.join("AGENTS.md");
+            if let Ok(true) = upsert_global_rule(&oc_agents, &vault_str) {
+                println!("[OK] OpenCode rule -> {}", oc_agents.display());
+            }
+            let oc_plugin = oc_dir.join("plugins/ohmybrain.js");
+            match write_opencode_plugin(&oc_plugin, &exe, &vault_str) {
+                Ok(()) => println!("[OK] OpenCode plugin hook -> {}", oc_plugin.display()),
+                Err(e) => eprintln!("[WARN] OpenCode plugin: {}", e),
             }
         }
     }

@@ -227,6 +227,7 @@ pub fn doctor_report(root: &Path, snapshot: &BrainSnapshot) -> Result<DoctorRepo
             ".claude/skills/ohmybrain/SKILL.md",
             ".codex/skills/ohmybrain/SKILL.md",
             ".kiro/skills/ohmybrain/SKILL.md",
+            ".config/opencode/skills/ohmybrain/SKILL.md",
         ] {
             if home.join(label).exists() {
                 installed_skills.push(format!("~/{}", label));
@@ -240,6 +241,7 @@ pub fn doctor_report(root: &Path, snapshot: &BrainSnapshot) -> Result<DoctorRepo
             ("Cursor", ".cursor/mcp.json"),
             ("Windsurf", ".codeium/windsurf/mcp_config.json"),
             ("Codex", ".codex/config.toml"),
+            ("OpenCode", ".config/opencode/opencode.json"),
         ] {
             let p = home.join(rel);
             if let Ok(raw) = fs::read_to_string(&p) {
