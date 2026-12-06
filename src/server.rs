@@ -1,0 +1,480 @@
+use crate::compiler::compile_context;
+use crate::db::{
+    capture_memory, create_domain, list_tasks, load_snapshot, safe_resolve_path, sync_vault,
+    BrainError,
+};
+use crate::lint::lint_brain;
+use crate::model::{Node, SynapseEvent};
+use crate::parser::{parse_frontmatter, sha256_hex};
+use crate::search::hybrid_search;
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Json};
+use axum::routing::{get, post};
+use axum::Router;
+use chrono::Utc;
+use futures::stream::Stream;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::convert::Infallible;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use tokio::sync::broadcast;
+use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::StreamExt;
+use tower_http::cors::CorsLayer;
+use tower_http::services::ServeDir;
+
+#[derive(Clone)]
+struct AppState {
+    root: PathBuf,
+    tx: broadcast::Sender<(String, String)>,
+    recent_synapses: Arc<Mutex<VecDeque<SynapseEvent>>>,
+}
+
+impl AppState {
+    fn record_and_broadcast(&self, mut ev: SynapseEvent) -> SynapseEvent {
+        if ev.id.is_empty() {
+            ev.id = format!("{}", Utc::now().timestamp_millis());
+        }
+        if ev.timestamp.is_empty() {
+            ev.timestamp = Utc::now().to_rfc3339();
+        }
+        if let Ok(mut q) = self.recent_synapses.lock() {
+            q.push_front(ev.clone());
+            while q.len() > 24 {
+                q.pop_back();
+            }
+        }
+        let payload = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
+        let _ = self.tx.send(("synapse-fire".into(), payload));
+        ev
+    }
+
+    fn broadcast_raw(&self, event_name: &str, data: Value) {
+        let _ = self.tx.send((event_name.to_string(), data.to_string()));
+    }
+}
+
+fn err_resp(e: BrainError) -> (StatusCode, Json<Value>) {
+    let code = match e {
+        BrainError::InvalidPath(_) | BrainError::BadInput(_) => StatusCode::BAD_REQUEST,
+        BrainError::NotFound(_) => StatusCode::NOT_FOUND,
+        BrainError::Conflict(_) => StatusCode::CONFLICT,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (code, Json(json!({ "error": e.to_string() })))
+}
+
+async fn api_events(
+    State(state): State<AppState>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let rx = state.tx.subscribe();
+    let initial = futures::stream::once(async {
+        Ok(Event::default()
+            .event("connected")
+            .data(r#"{"ok":true,"version":"0.1.0","engine":"ohmybrain-rust"}"#))
+    });
+    let live = BroadcastStream::new(rx).filter_map(|msg| match msg {
+        Ok((ev_name, data)) => Some(Ok(Event::default().event(ev_name).data(data))),
+        Err(_) => None,
+    });
+    Sse::new(initial.chain(live)).keep_alive(KeepAlive::default())
+}
+
+async fn api_graph(State(state): State<AppState>) -> impl IntoResponse {
+    match load_snapshot(&state.root) {
+        Ok(snap) => {
+            let health = lint_brain(&snap);
+            let enriched_nodes: Vec<Node> = snap
+                .nodes
+                .into_iter()
+                .map(|mut n| {
+                    let issues = health.node_issue_map.get(&n.id);
+                    let count = issues.map(|v| v.len()).unwrap_or(0);
+                    let sev = issues.and_then(|v| {
+                        if v.iter().any(|i| i.severity == "error") {
+                            Some("error".to_string())
+                        } else if v.iter().any(|i| i.severity == "warn") {
+                            Some("warn".to_string())
+                        } else if !v.is_empty() {
+                            Some("info".to_string())
+                        } else {
+                            None
+                        }
+                    });
+                    n.issue_count = Some(count);
+                    n.issue_severity = sev;
+                    n
+                })
+                .collect();
+
+            let recent: Vec<SynapseEvent> = state
+                .recent_synapses
+                .lock()
+                .map(|q| q.iter().take(6).cloned().collect())
+                .unwrap_or_default();
+
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "config": {
+                        "name": snap.config.name,
+                        "lang": snap.config.lang,
+                        "staleDays": snap.config.stale_days
+                    },
+                    "nodes": enriched_nodes,
+                    "edges": snap.edges,
+                    "domains": snap.domains,
+                    "decisions": snap.decisions,
+                    "health": {
+                        "score": health.score,
+                        "grade": health.grade,
+                        "freshnessAvg": health.freshness_avg,
+                        "summary": health.summary
+                    },
+                    "recentSynapses": recent,
+                    "stats": snap.stats
+                })),
+            )
+        }
+        Err(e) => err_resp(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct SearchParams {
+    q: Option<String>,
+    domain: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn api_search(
+    State(state): State<AppState>,
+    Query(params): Query<SearchParams>,
+) -> impl IntoResponse {
+    match load_snapshot(&state.root) {
+        Ok(snap) => {
+            let q = params.q.unwrap_or_default();
+            let limit = params.limit.unwrap_or(12);
+            let res = hybrid_search(&snap, &q, params.domain.as_deref(), limit);
+            (StatusCode::OK, Json(json!(res)))
+        }
+        Err(e) => err_resp(e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ContextParams {
+    domain: Option<String>,
+    q: Option<String>,
+    max_tokens: Option<usize>,
+    include_raw: Option<String>,
+    fire: Option<String>,
+}
+
+async fn api_context(
+    State(state): State<AppState>,
+    Query(params): Query<ContextParams>,
+) -> impl IntoResponse {
+    match load_snapshot(&state.root) {
+        Ok(snap) => {
+            let include_raw = params.include_raw.as_deref() == Some("1");
+            let max_tokens = params.max_tokens.unwrap_or(1400);
+            let compiled = compile_context(
+                &snap,
+                params.domain.as_deref(),
+                params.q.as_deref(),
+                max_tokens,
+                true,
+                include_raw,
+            );
+            if params.fire.as_deref() != Some("0") && !compiled.included_nodes.is_empty() {
+                state.record_and_broadcast(SynapseEvent {
+                    id: String::new(),
+                    timestamp: String::new(),
+                    source: "compiler".into(),
+                    action: "context".into(),
+                    query: compiled.query.clone(),
+                    domain: compiled.domain.clone(),
+                    tokens: Some(compiled.used_tokens),
+                    node_ids: compiled.included_nodes.iter().take(8).cloned().collect(),
+                    summary: format!(
+                        "compile [{}] · {}/{} tok · {} nodes",
+                        compiled.domain,
+                        compiled.used_tokens,
+                        compiled.max_tokens,
+                        compiled.included_nodes.len()
+                    ),
+                });
+            }
+            (StatusCode::OK, Json(json!(compiled)))
+        }
+        Err(e) => err_resp(e),
+    }
+}
+
+async fn api_lint(State(state): State<AppState>) -> impl IntoResponse {
+    match load_snapshot(&state.root) {
+        Ok(snap) => {
+            let report = lint_brain(&snap);
+            (StatusCode::OK, Json(json!(report)))
+        }
+        Err(e) => err_resp(e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SynapsePayload {
+    source: Option<String>,
+    action: Option<String>,
+    query: Option<String>,
+    domain: Option<String>,
+    tokens: Option<usize>,
+    node_ids: Option<Vec<String>>,
+    summary: Option<String>,
+}
+
+async fn api_synapse(
+    State(state): State<AppState>,
+    Json(payload): Json<SynapsePayload>,
+) -> impl IntoResponse {
+    let ev = state.record_and_broadcast(SynapseEvent {
+        id: String::new(),
+        timestamp: String::new(),
+        source: payload.source.unwrap_or_else(|| "ui".into()),
+        action: payload.action.unwrap_or_else(|| "pulse".into()),
+        query: payload.query.unwrap_or_default(),
+        domain: payload.domain.unwrap_or_else(|| "all".into()),
+        tokens: payload.tokens,
+        node_ids: payload
+            .node_ids
+            .unwrap_or_default()
+            .into_iter()
+            .take(10)
+            .collect(),
+        summary: payload.summary.unwrap_or_else(|| "Synaptic wave".into()),
+    });
+    (StatusCode::OK, Json(json!({ "ok": true, "event": ev })))
+}
+
+#[derive(Deserialize)]
+struct FileGetParams {
+    path: Option<String>,
+}
+
+async fn api_file_get(
+    State(state): State<AppState>,
+    Query(params): Query<FileGetParams>,
+) -> impl IntoResponse {
+    let rel = params.path.unwrap_or_default();
+    let Ok((full, clean_rel)) = safe_resolve_path(&state.root, &rel) else {
+        return err_resp(BrainError::InvalidPath(rel));
+    };
+    let Ok(content) = fs::read_to_string(&full) else {
+        return err_resp(BrainError::NotFound(clean_rel));
+    };
+    let sha = sha256_hex(&content);
+    let (fm, body) = parse_frontmatter(&content);
+    let updated = fm
+        .get_str("updated")
+        .or_else(|| fm.get_str("date"))
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
+    let id = clean_rel.trim_end_matches(".md").to_string();
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "path": clean_rel,
+            "id": id,
+            "meta": fm.scalars,
+            "body": body,
+            "raw": content,
+            "sha256": sha,
+            "updated": updated
+        })),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FilePutPayload {
+    path: String,
+    raw: String,
+    expected_sha256: Option<String>,
+}
+
+async fn api_file_put(
+    State(state): State<AppState>,
+    Json(payload): Json<FilePutPayload>,
+) -> impl IntoResponse {
+    let Ok((full, clean_rel)) = safe_resolve_path(&state.root, &payload.path) else {
+        return err_resp(BrainError::InvalidPath(payload.path));
+    };
+    if !clean_rel.ends_with(".md") {
+        return err_resp(BrainError::BadInput("only .md files allowed".into()));
+    }
+    if let Some(exp) = payload.expected_sha256 {
+        if let Ok(cur) = fs::read_to_string(&full) {
+            let cur_sha = sha256_hex(&cur);
+            if cur_sha != exp {
+                return err_resp(BrainError::Conflict(format!(
+                    "SHA-256 mismatch: expected {}, actual {}",
+                    exp, cur_sha
+                )));
+            }
+        }
+    }
+    if let Err(e) = fs::write(&full, &payload.raw) {
+        return err_resp(BrainError::Io(e.to_string()));
+    }
+    let _ = sync_vault(&state.root);
+    let changed_id = clean_rel.trim_end_matches(".md").to_string();
+    state.broadcast_raw("brain-updated", json!({ "changedId": changed_id }));
+    state.record_and_broadcast(SynapseEvent {
+        id: String::new(),
+        timestamp: String::new(),
+        source: "editor".into(),
+        action: "save".into(),
+        query: String::new(),
+        domain: "all".into(),
+        tokens: None,
+        node_ids: vec![changed_id],
+        summary: format!("updated {}", clean_rel),
+    });
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "path": clean_rel, "sha256": sha256_hex(&payload.raw) })),
+    )
+}
+
+#[derive(Deserialize)]
+struct CapturePayload {
+    text: String,
+    domain: Option<String>,
+    title: Option<String>,
+    tags: Option<Vec<String>>,
+    source: Option<String>,
+}
+
+async fn api_capture(
+    State(state): State<AppState>,
+    Json(payload): Json<CapturePayload>,
+) -> impl IntoResponse {
+    let tags = payload.tags.unwrap_or_default();
+    match capture_memory(
+        &state.root,
+        &payload.text,
+        payload.domain.as_deref(),
+        payload.title.as_deref(),
+        &tags,
+    ) {
+        Ok((id, path, domain, title)) => {
+            state.broadcast_raw("brain-updated", json!({ "changedId": id }));
+            let state_node = format!("domains/{}/STATE", domain);
+            state.record_and_broadcast(SynapseEvent {
+                id: String::new(),
+                timestamp: String::new(),
+                source: payload.source.unwrap_or_else(|| "ui".into()),
+                action: "capture".into(),
+                query: String::new(),
+                domain: domain.clone(),
+                tokens: None,
+                node_ids: vec![id.clone(), state_node],
+                summary: format!("capture → {}", title.chars().take(42).collect::<String>()),
+            });
+            (
+                StatusCode::CREATED,
+                Json(json!({ "ok": true, "id": id, "path": path, "domain": domain, "title": title })),
+            )
+        }
+        Err(e) => err_resp(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct DomainPayload {
+    name: String,
+    short: Option<String>,
+    summary: Option<String>,
+}
+
+async fn api_domain(
+    State(state): State<AppState>,
+    Json(payload): Json<DomainPayload>,
+) -> impl IntoResponse {
+    match create_domain(
+        &state.root,
+        &payload.name,
+        payload.short.as_deref(),
+        payload.summary.as_deref(),
+    ) {
+        Ok(dom) => {
+            state.broadcast_raw("brain-updated", json!({ "changedId": dom.state_id }));
+            state.record_and_broadcast(SynapseEvent {
+                id: String::new(),
+                timestamp: String::new(),
+                source: "ui".into(),
+                action: "domain".into(),
+                query: String::new(),
+                domain: dom.id.clone(),
+                tokens: None,
+                node_ids: vec![
+                    dom.state_id.clone(),
+                    dom.playbook_id.clone(),
+                    dom.decisions_id.clone(),
+                ],
+                summary: format!("new domain → {}", dom.label),
+            });
+            (StatusCode::CREATED, Json(json!({ "ok": true, "domain": dom })))
+        }
+        Err(e) => err_resp(e),
+    }
+}
+
+async fn api_tasks(State(state): State<AppState>) -> impl IntoResponse {
+    match list_tasks(&state.root) {
+        Ok(tasks) => (StatusCode::OK, Json(json!({ "tasks": tasks }))),
+        Err(e) => err_resp(e),
+    }
+}
+
+pub async fn serve(root: PathBuf, web_dir: PathBuf, port: u16) -> Result<(), String> {
+    let _ = sync_vault(&root);
+    let (tx, _) = broadcast::channel(64);
+    let state = AppState {
+        root,
+        tx,
+        recent_synapses: Arc::new(Mutex::new(VecDeque::new())),
+    };
+
+    let app = Router::new()
+        .route("/api/events", get(api_events))
+        .route("/api/graph", get(api_graph))
+        .route("/api/search", get(api_search))
+        .route("/api/context", get(api_context))
+        .route("/api/lint", get(api_lint))
+        .route("/api/synapse", post(api_synapse))
+        .route("/api/file", get(api_file_get).put(api_file_put))
+        .route("/api/capture", post(api_capture))
+        .route("/api/domain", post(api_domain))
+        .route("/api/tasks", get(api_tasks))
+        .fallback_service(ServeDir::new(web_dir).append_index_html_on_directories(true))
+        .layer(CorsLayer::permissive())
+        .with_state(state);
+
+    let addr = format!("127.0.0.1:{}", port);
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .map_err(|e| format!("Failed to bind {}: {}", addr, e))?;
+    println!("ohmybrain 3D Cortex & API listening on http://{}", addr);
+    axum::serve(listener, app)
+        .await
+        .map_err(|e| format!("Server error: {}", e))
+}

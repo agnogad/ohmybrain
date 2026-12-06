@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Brain OS — Cortex</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@300;400;500&family=IBM+Plex+Sans:ital,wght@0,300;0,400;0,500;1,400&family=Newsreader:ital,opsz,wght@0,6..72,300;0,6..72,400;1,6..72,300;1,6..72,400&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="/styles.css?v=20" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/vendor/three/build/three.module.js",
+        "three/addons/": "/vendor/three/examples/jsm/",
+        "marked": "/vendor/marked.esm.js"
+      }
+    }
+  </script>
+</head>
+<body>
+  <!-- Full-bleed obsidian Three.js spatial cortex canvas -->
+  <div id="canvas-wrap" aria-label="3D Knowledge Cortex"></div>
+
+  <!-- Subtle monochrome film grain -->
+  <div class="film-grain" aria-hidden="true"></div>
+
+  <!-- Projected minimal 3D labels -->
+  <div id="labels-layer" aria-hidden="true"></div>
+
+  <!-- Precision hover telemetry reticle -->
+  <div id="hover-card" class="hover-card" hidden aria-hidden="true"></div>
+
+  <!-- Top-left quiet editorial identity + clickable health radar trigger -->
+  <header class="brand">
+    <div class="brand-row">
+      <button id="brand-reset" class="text-action brand-title" title="Reset camera (0)">brain-os</button>
+      <button id="lang-toggle" class="lang-toggle" title="Switch language">TR</button>
+    </div>
+    <div class="brand-subrow">
+      <span id="brand-meta" class="brand-meta">loading…</span>
+      <span class="meta-sep">·</span>
+      <button id="btn-inspector" class="health-trigger" title="Health, Context Compiler & Domains (H)">
+        <span id="health-score-pill">100%</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- Top-right borderless typographic domain navigation -->
+  <nav id="domain-nav" class="domain-nav" aria-label="Domain filter"></nav>
+
+  <!-- Bottom-left quiet spatial morphology & neuro-optics controls -->
+  <div class="mode-dock">
+    <div class="mode-switch" role="group" aria-label="Spatial topology">
+      <button id="mode-cortex" class="mode-btn is-active" data-mode="cortex" title="Anatomical Cortex (M)">Korteks</button>
+      <span class="mode-sep">·</span>
+      <button id="mode-orbit" class="mode-btn" data-mode="orbit" title="Orbital Astrolabe (M)">Yörünge</button>
+      <span class="mode-sep">·</span>
+      <button id="mode-strata" class="mode-btn" data-mode="strata" title="Memory Strata (M)">Katman</button>
+    </div>
+    <span class="dock-divider">|</span>
+    <div class="optics-switch">
+      <button id="btn-scan" class="mode-btn" title="Volumetric MRI Axial Scan (T)">Tarama</button>
+      <span class="mode-sep">·</span>
+      <button id="btn-storm" class="mode-btn" title="Fire Synaptic Cascade (Space)">Darbe</button>
+    </div>
+  </div>
+
+  <!-- Bottom-center hairline command bar (hybrid BM25+graph search & instant raw capture) -->
+  <div class="command-dock">
+    <div id="search-results" class="search-results" hidden></div>
+    <form id="command-form" class="command-bar" autocomplete="off">
+      <input
+        id="command-input"
+        type="text"
+        placeholder="Ara veya + ile ham not düş…"
+        spellcheck="false"
+        aria-label="Search brain or add raw capture"
+      />
+      <span id="command-cue" class="command-cue">/</span>
+    </form>
+  </div>
+
+  <!-- Bottom-right whisper-quiet live MCP & agent synapse telemetry stream -->
+  <div id="synapse-feed" class="synapse-feed" aria-live="polite"></div>
+
+  <!-- Quiet status toast -->
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <!-- Left-side Editorial Inspector Drawer (Health Radar · Context Compiler · + New Domain) -->
+  <aside id="inspector" class="inspector" aria-hidden="true">
+    <div class="inspector-top">
+      <div class="inspector-tabs" role="tablist">
+        <button class="insp-tab is-active" data-tab="health" id="tab-health">Sağlık</button>
+        <button class="insp-tab" data-tab="compiler" id="tab-compiler">Derleyici</button>
+        <button class="insp-tab" data-tab="domain" id="tab-domain">+ Alan</button>
+      </div>
+      <button id="btn-inspector-close" class="text-action" title="Close (Esc)">Kapat</button>
+    </div>
+
+    <div class="inspector-body">
+      <!-- Tab 1: Health Radar & Anti-Rot Lint -->
+      <section id="pane-health" class="insp-pane">
+        <div class="health-hero">
+          <div class="health-score-wrap">
+            <span id="health-big-score" class="health-big-score">100</span>
+            <span id="health-grade" class="health-grade">A+</span>
+          </div>
+          <div id="health-submetrics" class="health-submetrics"></div>
+        </div>
+
+        <div class="insp-section">
+          <div id="lbl-decisions-head" class="insp-label">Karar Yaşam Döngüsü</div>
+          <div id="decisions-strip" class="decisions-strip"></div>
+        </div>
+
+        <div class="insp-section">
+          <div class="insp-label-row">
+            <span id="lbl-issues-head" class="insp-label">Tanılama Bulguları</span>
+            <button id="btn-refresh-lint" class="text-action mono-xs">Yenile</button>
+          </div>
+          <div id="lint-issues" class="lint-issues"></div>
+        </div>
+      </section>
+
+      <!-- Tab 2: Token-Budgeted Context Compiler (Live MCP Preview) -->
+      <section id="pane-compiler" class="insp-pane" hidden>
+        <p id="lbl-compiler-desc" class="insp-desc">
+          Ajanlara verilen token-bütçeli, kaynak etiketli izole bağlam paketini canlı test et.
+        </p>
+        <form id="compiler-form" class="insp-form">
+          <label class="field-row">
+            <span id="lbl-comp-domain" class="field-label">Alan</span>
+            <select id="comp-domain" class="field-input"></select>
+          </label>
+          <label class="field-row">
+            <span id="lbl-comp-query" class="field-label">Odak / Sorgu</span>
+            <input id="comp-query" type="text" class="field-input" placeholder="opsiyonel…" spellcheck="false" />
+          </label>
+          <div class="field-row">
+            <span id="lbl-comp-budget" class="field-label">Token Bütçesi</span>
+            <div class="budget-pills">
+              <button type="button" class="budget-btn" data-budget="600">600</button>
+              <button type="button" class="budget-btn is-active" data-budget="1400">1400</button>
+              <button type="button" class="budget-btn" data-budget="2400">2400</button>
+            </div>
+          </div>
+          <div class="form-actions">
+            <button type="submit" id="btn-compile-run" class="action-hairline is-primary">Derle &amp; Ateşle</button>
+            <button type="button" id="btn-compile-copy" class="action-hairline" hidden>Kopyala</button>
+          </div>
+        </form>
+
+        <div id="compiler-stats" class="compiler-stats" hidden></div>
+        <pre id="compiler-output" class="compiler-output" hidden></pre>
+      </section>
+
+      <!-- Tab 3: Live New Domain Studio -->
+      <section id="pane-domain" class="insp-pane" hidden>
+        <p id="lbl-domain-desc" class="insp-desc">
+          Yeni bir çalışma alanı oluştur: STATE, PLAYBOOK ve DECISIONS otomatik kurulur ve 3D kortekste yeni bir lob olarak doğar.
+        </p>
+        <form id="domain-form" class="insp-form">
+          <label class="field-row">
+            <span id="lbl-dom-name" class="field-label">Alan Adı</span>
+            <input id="dom-name" type="text" class="field-input" placeholder="örn. Rust Engine" required spellcheck="false" />
+          </label>
+          <label class="field-row">
+            <span id="lbl-dom-short" class="field-label">Kısa Etiket</span>
+            <input id="dom-short" type="text" class="field-input" placeholder="örn. Rust" maxlength="14" spellcheck="false" />
+          </label>
+          <label class="field-row">
+            <span id="lbl-dom-summary" class="field-label">Odak Özeti</span>
+            <textarea id="dom-summary" class="field-input field-textarea" rows="3" placeholder="Tek cümlelik hedef veya kısıt…"></textarea>
+          </label>
+          <div class="form-actions">
+            <button type="submit" id="btn-domain-create" class="action-hairline is-primary">Alanı Oluştur</button>
+          </div>
+        </form>
+      </section>
+    </div>
+  </aside>
+
+  <!-- Right-side editorial reader / editor drawer -->
+  <aside id="reader" class="reader" aria-hidden="true">
+    <div class="reader-top">
+      <div class="reader-meta">
+        <span id="reader-path" class="mono-path"></span>
+        <span class="meta-sep">·</span>
+        <span id="reader-kind" class="mono-kind"></span>
+        <span class="meta-sep">·</span>
+        <span id="reader-date" class="mono-date"></span>
+        <span class="meta-sep">·</span>
+        <span id="reader-fresh" class="mono-fresh"></span>
+      </div>
+      <div class="reader-actions">
+        <button id="btn-edit" class="text-action">Düzenle</button>
+        <button id="btn-save" class="text-action is-accent" hidden>Kaydet</button>
+        <button id="btn-cancel" class="text-action" hidden>Vazgeç</button>
+        <button id="btn-close" class="text-action" title="Kapat (Esc)">Kapat</button>
+      </div>
+    </div>
+
+    <div id="reader-body" class="reader-body"></div>
+    <textarea id="reader-editor" class="reader-editor" spellcheck="false" hidden></textarea>
+
+    <div id="reader-links" class="reader-links" hidden>
+      <div id="lbl-links-head" class="links-label">Bağlantılar</div>
+      <div id="reader-links-list" class="links-list"></div>
+    </div>
+  </aside>
+
+  <script type="module" src="/app.js?v=20"></script>
+</body>
+</html>

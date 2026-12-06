@@ -1,0 +1,310 @@
+use crate::compiler::compile_context;
+use crate::db::{capture_memory, create_task, load_snapshot, note_edit, update_task};
+use crate::lint::lint_brain;
+use crate::search::hybrid_search;
+use serde_json::{json, Value};
+use std::io::{self, BufRead, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::time::Duration;
+
+fn fire_synapse(port: u16, payload: Value) {
+    let body = payload.to_string();
+    std::thread::spawn(move || {
+        if let Ok(mut stream) =
+            TcpStream::connect_timeout(&format!("127.0.0.1:{}", port).parse().unwrap(), Duration::from_millis(160))
+        {
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(160)));
+            let req = format!(
+                "POST /api/synapse HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                port,
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(req.as_bytes());
+        }
+    });
+}
+
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "brain_search",
+            "description": "Hybrid local search (Okapi BM25 + 1-hop graph expansion + freshness weighting) across the Second Brain. Automatically excludes private/untrusted notes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Search query (Turkish & English supported)." },
+                    "domain": { "type": "string", "description": "Optional domain slug filter or 'all'." },
+                    "limit": { "type": "number", "description": "Max hits (default 8, max 20)." }
+                },
+                "required": ["query"]
+            }
+        },
+        {
+            "name": "brain_context",
+            "description": "Compile a strictly token-budgeted, source-cited context brief for a domain and/or query.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "domain": { "type": "string", "description": "Target domain slug or short name." },
+                    "query": { "type": "string", "description": "Optional task focus." },
+                    "maxTokens": { "type": "number", "description": "Hard token budget (250-8000, default 1400)." },
+                    "includeCore": { "type": "boolean", "description": "Include core principles/handoff (default true)." },
+                    "includeRaw": { "type": "boolean", "description": "Include raw captures (default false)." }
+                }
+            }
+        },
+        {
+            "name": "brain_capture",
+            "description": "Capture an immutable raw thought/finding into raw/captures/ and append to log.md.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string", "description": "Markdown body to capture." },
+                    "domain": { "type": "string", "description": "Optional domain slug." },
+                    "title": { "type": "string", "description": "Optional title." },
+                    "tags": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["text"]
+            }
+        },
+        {
+            "name": "brain_lint",
+            "description": "Run anti-rot diagnostics (0-100 health score, broken wikilinks, stale states, orphaned captures, contradictions).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "brain_edit",
+            "description": "Safely edit an existing note with SHA-256 optimistic concurrency check and unique target replacement.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Relative path to markdown file." },
+                    "expectedSha256": { "type": "string", "description": "Optional SHA-256 hash for conflict detection." },
+                    "old": { "type": "string", "description": "Exact unique text to replace." },
+                    "new": { "type": "string", "description": "Replacement text." }
+                },
+                "required": ["path", "old", "new"]
+            }
+        },
+        {
+            "name": "brain_task",
+            "description": "Create or update a revision-tracked task (action: 'create' | 'update').",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["create", "update"] },
+                    "id": { "type": "string" },
+                    "title": { "type": "string" },
+                    "owner": { "type": "string" },
+                    "domain": { "type": "string" },
+                    "body": { "type": "string" },
+                    "expectedRevision": { "type": "number" },
+                    "status": { "type": "string" }
+                },
+                "required": ["action", "id"]
+            }
+        }
+    ])
+}
+
+fn handle_tool_call(root: &Path, viewer_port: u16, name: &str, args: &Value) -> Result<String, String> {
+    match name {
+        "brain_search" => {
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let domain = args.get("domain").and_then(|v| v.as_str());
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(8).min(20) as usize;
+            let snap = load_snapshot(root).map_err(|e| e.to_string())?;
+            let res = hybrid_search(&snap, query, domain, limit);
+            let node_ids: Vec<String> = res.hits.iter().take(6).map(|h| h.id.clone()).collect();
+            fire_synapse(
+                viewer_port,
+                json!({
+                    "source": "mcp",
+                    "action": "search",
+                    "query": query,
+                    "domain": domain.unwrap_or("all"),
+                    "nodeIds": node_ids,
+                    "summary": format!("MCP search '{}' → {} hits ({}ms)", query, res.hits.len(), res.elapsed_ms)
+                }),
+            );
+            Ok(serde_json::to_string_pretty(&res).unwrap_or_default())
+        }
+        "brain_context" => {
+            let domain = args.get("domain").and_then(|v| v.as_str());
+            let query = args.get("query").and_then(|v| v.as_str());
+            let max_tokens = args.get("maxTokens").and_then(|v| v.as_u64()).unwrap_or(1400) as usize;
+            let include_core = args.get("includeCore").and_then(|v| v.as_bool()).unwrap_or(true);
+            let include_raw = args.get("includeRaw").and_then(|v| v.as_bool()).unwrap_or(false);
+            let snap = load_snapshot(root).map_err(|e| e.to_string())?;
+            let compiled = compile_context(&snap, domain, query, max_tokens, include_core, include_raw);
+            fire_synapse(
+                viewer_port,
+                json!({
+                    "source": "mcp",
+                    "action": "context",
+                    "domain": compiled.domain,
+                    "query": compiled.query,
+                    "tokens": compiled.used_tokens,
+                    "nodeIds": compiled.included_nodes.iter().take(8).cloned().collect::<Vec<_>>(),
+                    "summary": format!("MCP context [{}] · {}/{} tok", compiled.domain, compiled.used_tokens, compiled.max_tokens)
+                }),
+            );
+            Ok(compiled.markdown)
+        }
+        "brain_capture" => {
+            let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            let domain = args.get("domain").and_then(|v| v.as_str());
+            let title = args.get("title").and_then(|v| v.as_str());
+            let tags: Vec<String> = args
+                .get("tags")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let (id, rel, dom, t) =
+                capture_memory(root, text, domain, title, &tags).map_err(|e| e.to_string())?;
+            fire_synapse(
+                viewer_port,
+                json!({
+                    "source": "mcp",
+                    "action": "capture",
+                    "domain": dom,
+                    "nodeIds": [id],
+                    "summary": format!("MCP capture → {}", t)
+                }),
+            );
+            Ok(json!({ "ok": true, "id": id, "path": rel, "domain": dom, "title": t }).to_string())
+        }
+        "brain_lint" => {
+            let snap = load_snapshot(root).map_err(|e| e.to_string())?;
+            let report = lint_brain(&snap);
+            fire_synapse(
+                viewer_port,
+                json!({
+                    "source": "mcp",
+                    "action": "lint",
+                    "summary": format!("MCP lint → {}/100 ({})", report.score, report.grade)
+                }),
+            );
+            Ok(serde_json::to_string_pretty(&report).unwrap_or_default())
+        }
+        "brain_edit" => {
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let expected = args.get("expectedSha256").and_then(|v| v.as_str());
+            let old = args.get("old").and_then(|v| v.as_str()).unwrap_or("");
+            let new = args.get("new").and_then(|v| v.as_str()).unwrap_or("");
+            let (rel, new_sha) = note_edit(root, path, expected, old, new).map_err(|e| e.to_string())?;
+            let id = rel.trim_end_matches(".md").to_string();
+            fire_synapse(
+                viewer_port,
+                json!({
+                    "source": "mcp",
+                    "action": "save",
+                    "nodeIds": [id],
+                    "summary": format!("MCP edit → {}", rel)
+                }),
+            );
+            Ok(json!({ "ok": true, "path": rel, "sha256": new_sha }).to_string())
+        }
+        "brain_task" => {
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            match action {
+                "create" => {
+                    let title = args.get("title").and_then(|v| v.as_str()).unwrap_or(id);
+                    let owner = args.get("owner").and_then(|v| v.as_str()).unwrap_or("user");
+                    let domain = args.get("domain").and_then(|v| v.as_str()).unwrap_or("global");
+                    let body = args.get("body").and_then(|v| v.as_str()).unwrap_or("");
+                    let item = create_task(root, id, title, owner, domain, body)
+                        .map_err(|e| e.to_string())?;
+                    Ok(serde_json::to_string_pretty(&item).unwrap_or_default())
+                }
+                "update" => {
+                    let rev = args.get("expectedRevision").and_then(|v| v.as_i64()).unwrap_or(1);
+                    let status = args.get("status").and_then(|v| v.as_str());
+                    let owner = args.get("owner").and_then(|v| v.as_str());
+                    let item = update_task(root, id, rev, status, owner).map_err(|e| e.to_string())?;
+                    Ok(serde_json::to_string_pretty(&item).unwrap_or_default())
+                }
+                _ => Err("Unknown task action; expected 'create' or 'update'".into()),
+            }
+        }
+        _ => Err(format!("Unknown tool: {}", name)),
+    }
+}
+
+pub fn run_mcp_stdio(root: &Path, viewer_port: u16) -> io::Result<()> {
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+
+    for line in stdin.lock().lines() {
+        let line = line?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let id = req.get("id").cloned();
+        let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+
+        if id.is_none() {
+            // Notification (e.g. notifications/initialized)
+            continue;
+        }
+        let id_val = id.unwrap();
+
+        let response = match method {
+            "initialize" => json!({
+                "jsonrpc": "2.0",
+                "id": id_val,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "ohmybrain-mcp", "version": env!("CARGO_PKG_VERSION") }
+                }
+            }),
+            "tools/list" => json!({
+                "jsonrpc": "2.0",
+                "id": id_val,
+                "result": { "tools": tool_definitions() }
+            }),
+            "tools/call" => {
+                let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+                let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                match handle_tool_call(root, viewer_port, name, &args) {
+                    Ok(text) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id_val,
+                        "result": {
+                            "content": [{ "type": "text", "text": text }]
+                        }
+                    }),
+                    Err(err) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id_val,
+                        "result": {
+                            "isError": true,
+                            "content": [{ "type": "text", "text": err }]
+                        }
+                    }),
+                }
+            }
+            _ => json!({
+                "jsonrpc": "2.0",
+                "id": id_val,
+                "error": { "code": -32601, "message": format!("Method not found: {}", method) }
+            }),
+        };
+
+        writeln!(stdout, "{}", response)?;
+        stdout.flush()?;
+    }
+    Ok(())
+}

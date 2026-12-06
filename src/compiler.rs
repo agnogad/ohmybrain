@@ -1,0 +1,246 @@
+use crate::model::{BrainSnapshot, CompiledContext, CompiledSection};
+use crate::parser::{normalize_text, tokenize};
+use crate::search::hybrid_search;
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+
+pub fn estimate_tokens(text: &str) -> usize {
+    if text.is_empty() {
+        0
+    } else {
+        (text.len() as f64 / 3.8).ceil() as usize
+    }
+}
+
+fn resolve_domain_id(snapshot: &BrainSnapshot, input: Option<&str>) -> Option<String> {
+    let raw = input?.trim();
+    if raw.is_empty() || raw == "all" {
+        return None;
+    }
+    let q = normalize_text(raw);
+    if let Some(exact) = snapshot.domains.iter().find(|d| normalize_text(&d.id) == q) {
+        return Some(exact.id.clone());
+    }
+    if let Some(partial) = snapshot.domains.iter().find(|d| {
+        normalize_text(&d.id).contains(&q)
+            || normalize_text(&d.short).contains(&q)
+            || normalize_text(&d.label).contains(&q)
+    }) {
+        return Some(partial.id.clone());
+    }
+    Some(raw.to_string())
+}
+
+fn role_priority(role: &str) -> f64 {
+    match role {
+        "playbook" => 1.35,
+        "decisions" => 1.30,
+        "state" => 1.25,
+        "handoff" => 1.15,
+        "principles" => 1.10,
+        "task" => 1.08,
+        "note" => 1.00,
+        "raw-capture" => 0.78,
+        _ => 0.85,
+    }
+}
+
+fn role_order(role: &str) -> u8 {
+    match role {
+        "playbook" => 0,
+        "decisions" => 1,
+        "state" => 2,
+        "handoff" => 3,
+        "principles" => 4,
+        "task" => 5,
+        "note" => 6,
+        "raw-capture" => 7,
+        _ => 8,
+    }
+}
+
+pub fn compile_context(
+    snapshot: &BrainSnapshot,
+    domain: Option<&str>,
+    query: Option<&str>,
+    max_tokens: usize,
+    include_core: bool,
+    include_raw: bool,
+) -> CompiledContext {
+    let t0 = Instant::now();
+    let budget = max_tokens.clamp(250, 8000);
+    let q_str = query.unwrap_or("").trim();
+    let domain_id = resolve_domain_id(snapshot, domain);
+
+    let query_terms = tokenize(q_str);
+    let mut search_boost: HashMap<String, f64> = HashMap::new();
+    if !q_str.is_empty() {
+        let sr = hybrid_search(snapshot, q_str, domain_id.as_deref(), 16);
+        for hit in sr.hits {
+            search_boost.insert(hit.id, hit.score);
+        }
+    }
+
+    struct Candidate {
+        node_id: String,
+        path: String,
+        heading: String,
+        role: String,
+        updated: String,
+        freshness_pct: u64,
+        text: String,
+        score: f64,
+        rendered: String,
+        tokens: usize,
+    }
+
+    let format_block = |path: &str, heading: &str, updated: &str, text: &str| -> String {
+        format!(
+            "### {} · `{}`\n[source: {}#{}, updated: {}]\n\n{}\n",
+            heading, path, path, heading, updated, text
+        )
+    };
+
+    let mut candidates: Vec<Candidate> = Vec::new();
+
+    for node in &snapshot.nodes {
+        // Privacy & untrusted isolation
+        if node.visibility == "private" || node.visibility == "untrusted" {
+            continue;
+        }
+        if !include_raw && node.layer == "raw" {
+            continue;
+        }
+
+        let in_domain = match &domain_id {
+            Some(dom) => {
+                (node.layer == "compiled" && node.cluster == *dom)
+                    || node.domains.iter().any(|d| d == dom)
+                    || (include_core && node.layer == "core")
+            }
+            None => true,
+        };
+        if !in_domain {
+            continue;
+        }
+
+        let Some(doc) = snapshot.docs.get(&node.id) else {
+            continue;
+        };
+        let boost = search_boost.get(&node.id).copied().unwrap_or(0.0);
+
+        for sec in &doc.sections {
+            let norm_sec = normalize_text(&format!("{} {}", sec.heading, sec.text));
+            let term_hits = query_terms
+                .iter()
+                .filter(|t| norm_sec.contains(t.as_str()))
+                .count() as f64;
+
+            let domain_bonus = if domain_id.as_ref().map(|d| node.cluster == *d).unwrap_or(false) {
+                1.4
+            } else {
+                1.0
+            };
+
+            let score = (role_priority(&node.role) * domain_bonus * (0.6 + 0.4 * node.freshness))
+                + boost * 0.45
+                + term_hits * 0.8;
+
+            let rendered = format_block(&node.path, &sec.heading, &node.updated, &sec.text);
+            let tokens = estimate_tokens(&rendered);
+
+            candidates.push(Candidate {
+                node_id: node.id.clone(),
+                path: node.path.clone(),
+                heading: sec.heading.clone(),
+                role: node.role.clone(),
+                updated: node.updated.clone(),
+                freshness_pct: node.freshness_pct,
+                text: sec.text.clone(),
+                score,
+                rendered,
+                tokens,
+            });
+        }
+    }
+
+    candidates.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+
+    let dom_label = domain_id.clone().unwrap_or_else(|| "global".into());
+    let header = format!(
+        "# Context Brief (`{}`)\n> Budget: {} tokens · Query: {}\n\n",
+        dom_label,
+        budget,
+        if q_str.is_empty() { "overview" } else { q_str }
+    );
+    let mut used_tokens = estimate_tokens(&header);
+    let mut packed: Vec<Candidate> = Vec::new();
+    let mut included_set: HashSet<String> = HashSet::new();
+    let mut omitted_count = 0usize;
+
+    for cand in candidates {
+        if used_tokens + cand.tokens <= budget {
+            used_tokens += cand.tokens;
+            included_set.insert(cand.node_id.clone());
+            packed.push(cand);
+        } else if packed.is_empty() || budget.saturating_sub(used_tokens) > 90 {
+            let remain_tokens = budget.saturating_sub(used_tokens).saturating_sub(30);
+            let avail_chars = (remain_tokens as f64 * 3.4) as usize;
+            if avail_chars >= 60 {
+                let clipped: String = cand.text.chars().take(avail_chars).collect();
+                let trimmed_text = format!("{}\n…[trimmed to token budget]", clipped.trim_end());
+                let rendered = format_block(&cand.path, &cand.heading, &cand.updated, &trimmed_text);
+                let tokens = estimate_tokens(&rendered);
+                if used_tokens + tokens <= budget {
+                    used_tokens += tokens;
+                    included_set.insert(cand.node_id.clone());
+                    packed.push(Candidate {
+                        rendered,
+                        tokens,
+                        text: trimmed_text,
+                        ..cand
+                    });
+                    continue;
+                }
+            }
+            omitted_count += 1;
+        } else {
+            omitted_count += 1;
+        }
+    }
+
+    packed.sort_by_key(|c| role_order(&c.role));
+
+    let mut markdown = header;
+    for c in &packed {
+        markdown.push_str(&c.rendered);
+        markdown.push('\n');
+    }
+
+    let included_nodes: Vec<String> = included_set.into_iter().collect();
+    let included_sections = packed
+        .into_iter()
+        .map(|p| CompiledSection {
+            node_id: p.node_id,
+            path: p.path,
+            heading: p.heading,
+            role: p.role,
+            tokens: p.tokens,
+            freshness_pct: p.freshness_pct,
+            updated: p.updated,
+        })
+        .collect();
+
+    let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+    CompiledContext {
+        used_tokens: estimate_tokens(&markdown),
+        max_tokens: budget,
+        domain: dom_label,
+        query: q_str.to_string(),
+        markdown,
+        included_nodes,
+        included_sections,
+        omitted_count,
+        elapsed_ms,
+    }
+}

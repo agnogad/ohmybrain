@@ -1,0 +1,996 @@
+use crate::model::*;
+use crate::parser::*;
+use chrono::Utc;
+use rusqlite::{params, Connection};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use walkdir::WalkDir;
+
+const IGNORE_DIRS: &[&str] = &[
+    ".git",
+    ".ohmybrain",
+    ".obsidian",
+    "node_modules",
+    "target",
+    ".claude",
+    ".gemini",
+];
+
+#[derive(Debug)]
+pub enum BrainError {
+    InvalidPath(String),
+    NotFound(String),
+    Conflict(String),
+    BadInput(String),
+    Io(String),
+    Db(String),
+}
+
+impl std::fmt::Display for BrainError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BrainError::InvalidPath(s) => write!(f, "Invalid path: {}", s),
+            BrainError::NotFound(s) => write!(f, "Not found: {}", s),
+            BrainError::Conflict(s) => write!(f, "Conflict: {}", s),
+            BrainError::BadInput(s) => write!(f, "Bad input: {}", s),
+            BrainError::Io(s) => write!(f, "IO error: {}", s),
+            BrainError::Db(s) => write!(f, "DB error: {}", s),
+        }
+    }
+}
+
+impl From<std::io::Error> for BrainError {
+    fn from(e: std::io::Error) -> Self {
+        BrainError::Io(e.to_string())
+    }
+}
+
+impl From<rusqlite::Error> for BrainError {
+    fn from(e: rusqlite::Error) -> Self {
+        BrainError::Db(e.to_string())
+    }
+}
+
+pub fn safe_resolve_path(root: &Path, rel: &str) -> Result<(PathBuf, String), BrainError> {
+    let clean = rel.trim().trim_start_matches('/').replace('\\', "/");
+    if clean.is_empty() {
+        return Err(BrainError::InvalidPath("empty path".into()));
+    }
+    let rel_path = Path::new(&clean);
+    for comp in rel_path.components() {
+        match comp {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(BrainError::InvalidPath("path traversal forbidden".into()));
+            }
+            _ => {}
+        }
+    }
+    let full = root.join(rel_path);
+    Ok((full, clean))
+}
+
+pub fn open_db(root: &Path) -> Result<Connection, BrainError> {
+    let state_dir = root.join(".ohmybrain");
+    fs::create_dir_all(&state_dir)?;
+    let db_path = state_dir.join("index.db");
+    let conn = Connection::open(db_path)?;
+    conn.execute_batch(
+        "
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+
+        CREATE TABLE IF NOT EXISTS files (
+            id TEXT PRIMARY KEY,
+            path TEXT NOT NULL UNIQUE,
+            sha256 TEXT NOT NULL,
+            title TEXT NOT NULL,
+            cluster TEXT NOT NULL,
+            layer TEXT NOT NULL,
+            role TEXT NOT NULL,
+            visibility TEXT NOT NULL,
+            updated TEXT NOT NULL,
+            mtime_ms INTEGER NOT NULL,
+            words INTEGER NOT NULL,
+            tags TEXT NOT NULL,
+            body TEXT NOT NULL
+        );
+
+        CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(
+            id UNINDEXED,
+            title,
+            path,
+            tags,
+            body,
+            tokenize='unicode61 remove_diacritics 2'
+        );
+
+        CREATE TABLE IF NOT EXISTS tasks (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            status TEXT NOT NULL,
+            owner TEXT NOT NULL,
+            domain TEXT NOT NULL,
+            revision INTEGER NOT NULL DEFAULT 1,
+            path TEXT NOT NULL,
+            updated TEXT NOT NULL
+        );
+        ",
+    )?;
+    Ok(conn)
+}
+
+pub fn load_config(root: &Path) -> BrainConfig {
+    let cfg_path = root.join("brain.config.json");
+    if let Ok(raw) = fs::read_to_string(cfg_path) {
+        if let Ok(mut cfg) = serde_json::from_str::<BrainConfig>(&raw) {
+            if cfg.stale_days == 0 {
+                cfg.stale_days = 14;
+            }
+            if cfg.lang.is_empty() {
+                cfg.lang = "en".into();
+            }
+            return cfg;
+        }
+    }
+    BrainConfig {
+        name: "ohmybrain".into(),
+        lang: "tr".into(),
+        stale_days: 14,
+        domain_meta: HashMap::new(),
+    }
+}
+
+pub fn sync_vault(root: &Path) -> Result<(usize, usize, usize), BrainError> {
+    let mut conn = open_db(root)?;
+    let mut existing: HashMap<String, String> = HashMap::new();
+    {
+        let mut stmt = conn.prepare("SELECT path, sha256 FROM files")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (p, h) = row?;
+            existing.insert(p, h);
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let mut added_or_updated = 0usize;
+    let mut unchanged = 0usize;
+
+    let tx = conn.transaction()?;
+
+    for entry in WalkDir::new(root)
+        .into_iter()
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            !IGNORE_DIRS.iter().any(|d| *d == name)
+        })
+        .filter_map(|e| e.ok())
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("md") {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(root)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        if rel.is_empty() {
+            continue;
+        }
+        seen.insert(rel.clone());
+
+        let raw = fs::read_to_string(path)?;
+        let sha = sha256_hex(&raw);
+
+        if existing.get(&rel).map(|s| s == &sha).unwrap_or(false) {
+            unchanged += 1;
+            continue;
+        }
+
+        let meta_fs = fs::metadata(path)?;
+        let mtime_ms = meta_fs
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
+        let (fm, body) = parse_frontmatter(&raw);
+        let id = rel.trim_end_matches(".md").to_string();
+        let cls = classify_node(&rel, &fm);
+        let title = extract_title(&rel, &fm, &body);
+        let visibility = fm
+            .get_str("visibility")
+            .unwrap_or("internal")
+            .to_lowercase();
+        let updated = fm
+            .get_str("updated")
+            .or_else(|| fm.get_str("date"))
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| {
+                chrono::DateTime::<Utc>::from_timestamp_millis(mtime_ms as i64)
+                    .map(|d| d.format("%Y-%m-%d").to_string())
+                    .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string())
+            });
+        let words = body.split_whitespace().count();
+        let tags = fm.get_list("tags").join(" ");
+
+        tx.execute(
+            "INSERT INTO files (id, path, sha256, title, cluster, layer, role, visibility, updated, mtime_ms, words, tags, body)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(id) DO UPDATE SET
+                path=excluded.path, sha256=excluded.sha256, title=excluded.title,
+                cluster=excluded.cluster, layer=excluded.layer, role=excluded.role,
+                visibility=excluded.visibility, updated=excluded.updated, mtime_ms=excluded.mtime_ms,
+                words=excluded.words, tags=excluded.tags, body=excluded.body",
+            params![
+                id,
+                rel,
+                sha,
+                title,
+                cls.cluster,
+                cls.layer,
+                cls.role,
+                visibility,
+                updated,
+                mtime_ms as i64,
+                words as i64,
+                tags,
+                body
+            ],
+        )?;
+
+        tx.execute("DELETE FROM files_fts WHERE id = ?1", params![id])?;
+        if visibility != "private" && visibility != "untrusted" {
+            tx.execute(
+                "INSERT INTO files_fts (id, title, path, tags, body) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, title, rel, tags, body],
+            )?;
+        }
+
+        if cls.role == "task" || rel.starts_with("tasks/") {
+            let task_id = fm
+                .get_str("id")
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| id.clone());
+            let status = fm.get_str("status").unwrap_or("active").to_string();
+            let owner = fm.get_str("owner").unwrap_or("user").to_string();
+            let domain = fm
+                .get_str("project")
+                .or_else(|| fm.get_str("domain"))
+                .unwrap_or("global")
+                .to_string();
+            let rev = fm
+                .get_str("revision")
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(1);
+            tx.execute(
+                "INSERT INTO tasks (id, title, status, owner, domain, revision, path, updated)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(id) DO UPDATE SET
+                    title=excluded.title, status=excluded.status, owner=excluded.owner,
+                    domain=excluded.domain, revision=excluded.revision, path=excluded.path, updated=excluded.updated",
+                params![task_id, title, status, owner, domain, rev, rel, updated],
+            )?;
+        }
+
+        added_or_updated += 1;
+    }
+
+    let mut removed = 0usize;
+    for old_path in existing.keys() {
+        if !seen.contains(old_path) {
+            let old_id = old_path.trim_end_matches(".md");
+            tx.execute("DELETE FROM files WHERE path = ?1", params![old_path])?;
+            tx.execute("DELETE FROM files_fts WHERE id = ?1", params![old_id])?;
+            tx.execute("DELETE FROM tasks WHERE path = ?1", params![old_path])?;
+            removed += 1;
+        }
+    }
+
+    tx.commit()?;
+    Ok((added_or_updated, unchanged, removed))
+}
+
+fn prettify_domain_name(domain_id: &str) -> String {
+    let cleaned = regex::Regex::new(r"^\d+-")
+        .unwrap()
+        .replace(domain_id, "")
+        .replace('-', " ");
+    let mut words = Vec::new();
+    for w in cleaned.split_whitespace() {
+        let mut chars = w.chars();
+        if let Some(first) = chars.next() {
+            words.push(format!(
+                "{}{}",
+                first.to_uppercase(),
+                chars.as_str()
+            ));
+        }
+    }
+    if words.is_empty() {
+        domain_id.to_string()
+    } else {
+        words.join(" ")
+    }
+}
+
+pub fn load_snapshot(root: &Path) -> Result<BrainSnapshot, BrainError> {
+    let _ = sync_vault(root)?;
+    let config = load_config(root);
+    let conn = open_db(root)?;
+
+    let mut nodes: Vec<Node> = Vec::new();
+    let mut docs: HashMap<String, DocContent> = HashMap::new();
+    let mut lookup: HashMap<String, String> = HashMap::new();
+    let mut raw_links: Vec<(String, Vec<TypedLink>, Vec<String>)> = Vec::new();
+    let mut all_decisions: Vec<DecisionItem> = Vec::new();
+    let mut decision_stats = DecisionStats::default();
+    let mut private_nodes = 0usize;
+
+    let mut stmt = conn.prepare(
+        "SELECT id, path, sha256, title, cluster, layer, role, visibility, updated, mtime_ms, words, tags, body FROM files",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
+            r.get::<_, String>(8)?,
+            r.get::<_, i64>(9)? as u64,
+            r.get::<_, i64>(10)? as usize,
+            r.get::<_, String>(11)?,
+            r.get::<_, String>(12)?,
+        ))
+    })?;
+
+    for row in rows {
+        let (id, path, sha256, title, cluster, layer, role, visibility, updated, mtime_ms, words, tags_str, body) =
+            row?;
+        let full = root.join(&path);
+        let raw = fs::read_to_string(&full).unwrap_or_else(|_| body.clone());
+        let (fm, _) = parse_frontmatter(&raw);
+
+        if visibility == "private" {
+            private_nodes += 1;
+        }
+
+        let excerpt = extract_excerpt(&body, 180);
+        let (dec_counts, dec_items) = parse_decisions(&id, &path, &body, &role);
+        decision_stats.active += dec_counts.active;
+        decision_stats.hypothesis += dec_counts.hypothesis;
+        decision_stats.superseded += dec_counts.superseded;
+        decision_stats.rejected += dec_counts.rejected;
+        decision_stats.total += dec_counts.active + dec_counts.hypothesis + dec_counts.superseded + dec_counts.rejected;
+        all_decisions.extend(dec_items);
+
+        let sections = extract_sections(&body, &title);
+        let (typed, plain) = extract_links(&raw);
+        let (freshness, freshness_pct, age_days, is_stale) =
+            compute_freshness(&updated, mtime_ms, &role, &layer, config.stale_days);
+
+        let domains = fm.get_list("domains");
+        let tags: Vec<String> = if !tags_str.is_empty() {
+            tags_str.split_whitespace().map(|s| s.to_string()).collect()
+        } else {
+            fm.get_list("tags")
+        };
+
+        let node = Node {
+            id: id.clone(),
+            path: path.clone(),
+            title: title.clone(),
+            cluster,
+            layer,
+            role,
+            priority: fm.get_str("priority").map(|s| s.to_string()),
+            visibility: visibility.clone(),
+            updated: updated.clone(),
+            mtime_ms,
+            sha256: sha256.clone(),
+            words,
+            excerpt,
+            domains,
+            tags,
+            freshness,
+            freshness_pct,
+            age_days,
+            is_stale,
+            decisions: dec_counts,
+            links: Vec::new(),
+            typed_links: Vec::new(),
+            in_degree: 0,
+            out_degree: 0,
+            issue_count: None,
+            issue_severity: None,
+        };
+
+        docs.insert(
+            id.clone(),
+            DocContent {
+                id: id.clone(),
+                path: path.clone(),
+                title,
+                visibility,
+                sha256,
+                updated,
+                body,
+                raw,
+                sections,
+            },
+        );
+
+        lookup.insert(id.to_lowercase(), id.clone());
+        let base = id.rsplit('/').next().unwrap_or(&id).to_lowercase();
+        lookup.entry(base).or_insert_with(|| id.clone());
+
+        raw_links.push((id, typed, plain));
+        nodes.push(node);
+    }
+
+    let mut node_idx: HashMap<String, usize> = HashMap::new();
+    for (i, n) in nodes.iter().enumerate() {
+        node_idx.insert(n.id.clone(), i);
+    }
+
+    let mut edge_map: HashMap<String, usize> = HashMap::new();
+    let mut edges: Vec<Edge> = Vec::new();
+    let mut broken_links: Vec<BrokenLink> = Vec::new();
+
+    fn edge_rank(kind: &str) -> u8 {
+        match kind {
+            "structure" => 1,
+            "synergy" => 2,
+            "provenance" => 3,
+            "wikilink" => 4,
+            "typed" => 5,
+            _ => 0,
+        }
+    }
+
+    let mut add_edge = |source: &str, target: &str, kind: &str, relation: Option<String>| {
+        if source.is_empty() || target.is_empty() || source == target {
+            return;
+        }
+        let key = if source < target {
+            format!("{}::{}", source, target)
+        } else {
+            format!("{}::{}", target, source)
+        };
+        if let Some(&idx) = edge_map.get(&key) {
+            if edge_rank(kind) > edge_rank(&edges[idx].kind) {
+                edges[idx].kind = kind.to_string();
+                if relation.is_some() {
+                    edges[idx].relation = relation;
+                }
+            }
+            return;
+        }
+        edge_map.insert(key, edges.len());
+        edges.push(Edge {
+            source: source.to_string(),
+            target: target.to_string(),
+            kind: kind.to_string(),
+            relation,
+        });
+    };
+
+    for (src_id, typed, plain) in raw_links {
+        for t in typed {
+            if let Some(resolved) = lookup.get(&t.target.to_lowercase()).cloned() {
+                add_edge(&src_id, &resolved, "typed", Some(t.relation.clone()));
+                if let Some(&idx) = node_idx.get(&src_id) {
+                    if !nodes[idx].links.contains(&resolved) {
+                        nodes[idx].links.push(resolved.clone());
+                    }
+                    nodes[idx].typed_links.push(TypedLink {
+                        target: resolved,
+                        relation: t.relation,
+                    });
+                }
+            } else {
+                broken_links.push(BrokenLink {
+                    source: src_id.clone(),
+                    target: t.target,
+                    relation: Some(t.relation),
+                });
+            }
+        }
+        for p in plain {
+            if let Some(resolved) = lookup.get(&p.to_lowercase()).cloned() {
+                add_edge(&src_id, &resolved, "wikilink", None);
+                if let Some(&idx) = node_idx.get(&src_id) {
+                    if !nodes[idx].links.contains(&resolved) {
+                        nodes[idx].links.push(resolved);
+                    }
+                }
+            } else if !p.contains('<') && !p.contains('>') && p.len() > 1 {
+                broken_links.push(BrokenLink {
+                    source: src_id.clone(),
+                    target: p,
+                    relation: None,
+                });
+            }
+        }
+    }
+
+    // Structural & provenance edges
+    let snapshot_clusters: Vec<(String, String, String, Vec<String>)> = nodes
+        .iter()
+        .map(|n| (n.id.clone(), n.layer.clone(), n.cluster.clone(), n.domains.clone()))
+        .collect();
+
+    for (id, layer, cluster, domains) in snapshot_clusters {
+        if layer == "compiled" {
+            let state_id = format!("domains/{}/STATE", cluster);
+            if id != state_id {
+                if let Some(resolved) = lookup.get(&state_id.to_lowercase()) {
+                    add_edge(&id, resolved, "structure", None);
+                }
+            }
+        } else if cluster == "raw" {
+            for dom in domains {
+                let dom_state = format!("domains/{}/STATE", dom);
+                if let Some(resolved) = lookup.get(&dom_state.to_lowercase()) {
+                    add_edge(&id, resolved, "provenance", None);
+                }
+            }
+        }
+    }
+
+    for e in &edges {
+        if let Some(&si) = node_idx.get(&e.source) {
+            nodes[si].out_degree += 1;
+        }
+        if let Some(&ti) = node_idx.get(&e.target) {
+            nodes[ti].in_degree += 1;
+        }
+    }
+
+    // Build domains
+    let mut domain_clusters: HashSet<String> = HashSet::new();
+    for n in &nodes {
+        if n.layer == "compiled" && n.cluster != "tasks" {
+            domain_clusters.insert(n.cluster.clone());
+        }
+    }
+    let mut sorted_domains: Vec<String> = domain_clusters.into_iter().collect();
+    sorted_domains.sort();
+
+    let regions = ["Prefrontal", "Temporal", "Parietal", "Occipital", "Limbic"];
+    let mut domains: Vec<DomainInfo> = Vec::new();
+    for (idx, dom_id) in sorted_domains.iter().enumerate() {
+        let dom_nodes: Vec<&Node> = nodes
+            .iter()
+            .filter(|n| n.layer == "compiled" && n.cluster == *dom_id)
+            .collect();
+        let avg_fresh = if dom_nodes.is_empty() {
+            100
+        } else {
+            (dom_nodes.iter().map(|n| n.freshness).sum::<f64>() / dom_nodes.len() as f64 * 100.0)
+                .round() as u64
+        };
+        let meta = config.domain_meta.get(dom_id);
+        let label = meta
+            .and_then(|m| m.label.clone())
+            .unwrap_or_else(|| prettify_domain_name(dom_id));
+        let short = meta
+            .and_then(|m| m.short.clone())
+            .unwrap_or_else(|| label.chars().take(12).collect());
+        let region = meta
+            .and_then(|m| m.region.clone())
+            .unwrap_or_else(|| regions[idx % regions.len()].to_string());
+
+        domains.push(DomainInfo {
+            id: dom_id.clone(),
+            short,
+            label,
+            region,
+            node_count: dom_nodes.len(),
+            freshness_avg: avg_fresh,
+            state_id: format!("domains/{}/STATE", dom_id),
+            playbook_id: format!("domains/{}/PLAYBOOK", dom_id),
+            decisions_id: format!("domains/{}/DECISIONS", dom_id),
+        });
+    }
+
+    let task_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))
+        .unwrap_or(0);
+
+    let raw_captures = nodes.iter().filter(|n| n.layer == "raw").count();
+    let stats = BrainStats {
+        nodes: nodes.len(),
+        edges: edges.len(),
+        domains: domains.len(),
+        raw_captures,
+        private_nodes,
+        tasks: task_count as usize,
+    };
+
+    Ok(BrainSnapshot {
+        config,
+        nodes,
+        docs,
+        edges,
+        domains,
+        decisions: DecisionSummary {
+            stats: decision_stats,
+            items: all_decisions,
+        },
+        broken_links,
+        stats,
+    })
+}
+
+pub fn note_edit(
+    root: &Path,
+    rel_path: &str,
+    expected_sha256: Option<&str>,
+    old_text: &str,
+    new_text: &str,
+) -> Result<(String, String), BrainError> {
+    let (full, clean_rel) = safe_resolve_path(root, rel_path)?;
+    if !full.exists() {
+        return Err(BrainError::NotFound(clean_rel));
+    }
+    let content = fs::read_to_string(&full)?;
+    let current_sha = sha256_hex(&content);
+    if let Some(exp) = expected_sha256 {
+        if exp != current_sha {
+            return Err(BrainError::Conflict(format!(
+                "SHA-256 mismatch for {}: expected {}, actual {}",
+                clean_rel, exp, current_sha
+            )));
+        }
+    }
+    let matches = content.matches(old_text).count();
+    if matches == 0 {
+        return Err(BrainError::BadInput(
+            "target `old` text not found in file".into(),
+        ));
+    }
+    if matches > 1 {
+        return Err(BrainError::BadInput(format!(
+            "target `old` text matched {} times; must be unique",
+            matches
+        )));
+    }
+    let updated = content.replacen(old_text, new_text, 1);
+    let new_sha = sha256_hex(&updated);
+    fs::write(&full, updated)?;
+    let _ = sync_vault(root)?;
+    Ok((clean_rel, new_sha))
+}
+
+pub fn capture_memory(
+    root: &Path,
+    text: &str,
+    domain: Option<&str>,
+    title: Option<&str>,
+    tags: &[String],
+) -> Result<(String, String, String, String), BrainError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(BrainError::BadInput("capture text cannot be empty".into()));
+    }
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let title_str = title
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            trimmed
+                .lines()
+                .next()
+                .unwrap_or("Capture")
+                .trim_start_matches('#')
+                .trim()
+                .chars()
+                .take(60)
+                .collect()
+        });
+
+    let slug: String = normalize_text(&title_str)
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    let slug = if slug.is_empty() {
+        format!("capture-{}", Utc::now().timestamp())
+    } else {
+        slug.chars().take(48).collect()
+    };
+
+    let rel = format!("raw/captures/{}-{}.md", today, slug);
+    let (full, clean_rel) = safe_resolve_path(root, &rel)?;
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let dom = domain.unwrap_or("core").trim();
+    let mut domains_yaml = String::new();
+    if !dom.is_empty() && dom != "core" && dom != "all" {
+        domains_yaml = format!("domains: [{}]\n", dom);
+    }
+    let tags_yaml = if tags.is_empty() {
+        String::new()
+    } else {
+        format!("tags: [{}]\n", tags.join(", "))
+    };
+
+    let md = format!(
+        "---\ntitle: \"{}\"\nupdated: {}\nrole: raw-capture\n{}{}\n---\n\n# {}\n\n{}\n",
+        title_str.replace('"', "'"),
+        today,
+        domains_yaml,
+        tags_yaml,
+        title_str,
+        trimmed
+    );
+    fs::write(&full, md)?;
+
+    // Append to log.md
+    let log_path = root.join("log.md");
+    let log_line = format!("- **{}** · `{}` · {}\n", today, clean_rel, title_str);
+    if log_path.exists() {
+        let mut prev = fs::read_to_string(&log_path)?;
+        if !prev.ends_with('\n') {
+            prev.push('\n');
+        }
+        prev.push_str(&log_line);
+        fs::write(&log_path, prev)?;
+    } else {
+        fs::write(&log_path, format!("# Brain Log\n\n{}", log_line))?;
+    }
+
+    let _ = sync_vault(root)?;
+    let id = clean_rel.trim_end_matches(".md").to_string();
+    Ok((id, clean_rel, dom.to_string(), title_str))
+}
+
+pub fn create_domain(
+    root: &Path,
+    name: &str,
+    short: Option<&str>,
+    summary: Option<&str>,
+) -> Result<DomainInfo, BrainError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(BrainError::BadInput("domain name cannot be empty".into()));
+    }
+    let slug: String = normalize_text(trimmed)
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+
+    let dom_dir = root.join("domains").join(&slug);
+    fs::create_dir_all(&dom_dir)?;
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let desc = summary.unwrap_or("Active project domain.").trim();
+
+    let state = format!(
+        "---\ntitle: \"{} — State\"\nupdated: {}\nrole: state\n---\n\n# {} — Current State\n\n{}\n\n## Next Actions\n\n- Define initial milestones in [[domains/{}/PLAYBOOK]].\n",
+        trimmed, today, trimmed, desc, slug
+    );
+    let playbook = format!(
+        "---\ntitle: \"{} — Playbook\"\nupdated: {}\nrole: playbook\n---\n\n# {} — Playbook\n\n- Keep rules concise and linked to [[domains/{}/DECISIONS]].\n",
+        trimmed, today, trimmed, slug
+    );
+    let decisions = format!(
+        "---\ntitle: \"{} — Decisions\"\nupdated: {}\nrole: decisions\n---\n\n# {} — Decision Log\n\n## Active Decisions\n\n- [ACTIVE] **{} · Domain Created:** Initialized `{}`.\n",
+        trimmed, today, trimmed, today, slug
+    );
+
+    fs::write(dom_dir.join("STATE.md"), state)?;
+    fs::write(dom_dir.join("PLAYBOOK.md"), playbook)?;
+    fs::write(dom_dir.join("DECISIONS.md"), decisions)?;
+
+    let short_str = short
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| trimmed.chars().take(12).collect());
+
+    let mut cfg = load_config(root);
+    cfg.domain_meta.insert(
+        slug.clone(),
+        DomainMetaConfig {
+            short: Some(short_str.clone()),
+            label: Some(trimmed.to_string()),
+            region: Some("Prefrontal".to_string()),
+        },
+    );
+    let cfg_path = root.join("brain.config.json");
+    let _ = fs::write(cfg_path, serde_json::to_string_pretty(&cfg).unwrap_or_default());
+
+    let _ = sync_vault(root)?;
+    Ok(DomainInfo {
+        id: slug.clone(),
+        short: short_str,
+        label: trimmed.to_string(),
+        region: "Prefrontal".to_string(),
+        node_count: 3,
+        freshness_avg: 100,
+        state_id: format!("domains/{}/STATE", slug),
+        playbook_id: format!("domains/{}/PLAYBOOK", slug),
+        decisions_id: format!("domains/{}/DECISIONS", slug),
+    })
+}
+
+pub fn create_task(
+    root: &Path,
+    id: &str,
+    title: &str,
+    owner: &str,
+    domain: &str,
+    body: &str,
+) -> Result<TaskItem, BrainError> {
+    let clean_id: String = id
+        .trim()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    if clean_id.is_empty() {
+        return Err(BrainError::BadInput("invalid task id".into()));
+    }
+    let rel = format!("tasks/{}.md", clean_id);
+    let (full, clean_rel) = safe_resolve_path(root, &rel)?;
+    if full.exists() {
+        return Err(BrainError::Conflict(format!("task already exists: {}", clean_rel)));
+    }
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let md = format!(
+        "---\nid: {}\ntitle: \"{}\"\nkind: task\nrole: task\nstatus: active\nowner: {}\ndomain: {}\nrevision: 1\nupdated: {}\nvisibility: internal\n---\n\n# {}\n\n{}\n",
+        clean_id,
+        title.replace('"', "'"),
+        owner,
+        domain,
+        today,
+        title,
+        body.trim()
+    );
+    fs::write(&full, md)?;
+    let _ = sync_vault(root)?;
+    Ok(TaskItem {
+        id: clean_id,
+        title: title.to_string(),
+        status: "active".into(),
+        owner: owner.into(),
+        domain: domain.into(),
+        revision: 1,
+        path: clean_rel,
+        updated: today,
+    })
+}
+
+pub fn update_task(
+    root: &Path,
+    id: &str,
+    expected_revision: i64,
+    new_status: Option<&str>,
+    new_owner: Option<&str>,
+) -> Result<TaskItem, BrainError> {
+    let conn = open_db(root)?;
+    let row: Result<(String, String, String, String, i64, String), rusqlite::Error> = conn.query_row(
+        "SELECT title, status, owner, domain, revision, path FROM tasks WHERE id = ?1",
+        params![id],
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        },
+    );
+    let (title, cur_status, cur_owner, domain, cur_rev, path) =
+        row.map_err(|_| BrainError::NotFound(format!("task {}", id)))?;
+
+    if cur_rev != expected_revision {
+        return Err(BrainError::Conflict(format!(
+            "task {} revision mismatch: expected {}, actual {}",
+            id, expected_revision, cur_rev
+        )));
+    }
+
+    let next_status = new_status.unwrap_or(&cur_status).to_string();
+    let next_owner = new_owner.unwrap_or(&cur_owner).to_string();
+    let next_rev = cur_rev + 1;
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+
+    let (full, _) = safe_resolve_path(root, &path)?;
+    let raw = fs::read_to_string(&full)?;
+    let updated_raw = replace_frontmatter_field(&raw, "status", &next_status);
+    let updated_raw = replace_frontmatter_field(&updated_raw, "owner", &next_owner);
+    let updated_raw = replace_frontmatter_field(&updated_raw, "revision", &next_rev.to_string());
+    let updated_raw = replace_frontmatter_field(&updated_raw, "updated", &today);
+    fs::write(&full, updated_raw)?;
+
+    let _ = sync_vault(root)?;
+    Ok(TaskItem {
+        id: id.to_string(),
+        title,
+        status: next_status,
+        owner: next_owner,
+        domain,
+        revision: next_rev,
+        path,
+        updated: today,
+    })
+}
+
+pub fn list_tasks(root: &Path) -> Result<Vec<TaskItem>, BrainError> {
+    let conn = open_db(root)?;
+    let mut stmt = conn.prepare(
+        "SELECT id, title, status, owner, domain, revision, path, updated FROM tasks ORDER BY updated DESC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(TaskItem {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            status: r.get(2)?,
+            owner: r.get(3)?,
+            domain: r.get(4)?,
+            revision: r.get(5)?,
+            path: r.get(6)?,
+            updated: r.get(7)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+fn replace_frontmatter_field(raw: &str, key: &str, val: &str) -> String {
+    let mut out = Vec::new();
+    let mut in_fm = false;
+    let mut replaced = false;
+    for (idx, line) in raw.lines().enumerate() {
+        if idx == 0 && line.trim() == "---" {
+            in_fm = true;
+            out.push(line.to_string());
+            continue;
+        }
+        if in_fm && line.trim() == "---" {
+            if !replaced {
+                out.push(format!("{}: {}", key, val));
+            }
+            in_fm = false;
+            out.push(line.to_string());
+            continue;
+        }
+        if in_fm && line.trim_start().starts_with(&format!("{}:", key)) {
+            out.push(format!("{}: {}", key, val));
+            replaced = true;
+            continue;
+        }
+        out.push(line.to_string());
+    }
+    let mut res = out.join("\n");
+    if raw.ends_with('\n') {
+        res.push('\n');
+    }
+    res
+}

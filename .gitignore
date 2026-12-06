@@ -1,0 +1,5 @@
+/target/
+.ohmybrain/
+*.db
+*.db-wal
+*.db-shm

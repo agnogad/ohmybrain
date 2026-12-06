@@ -1,0 +1,142 @@
+# OhMyBrain
+
+> **A Rust-powered, local-first Cognitive Operating System, SQLite FTS5 + Graph Engine, MCP Server & 3D Anatomical Cortex for AI coding agents.**  
+> Zero cloud. Zero API keys. Zero Python or Node.js runtime required. Single Rust binary + Markdown + Three.js WebGL.
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-d2c1a3.svg)](./LICENSE)
+[![Rust: 2021](https://img.shields.io/badge/Rust-2021%20Edition-orange.svg)](https://www.rust-lang.org/)
+[![MCP: Stdio JSON-RPC 2.0](https://img.shields.io/badge/MCP-Stdio%20JSON--RPC%202.0-blue.svg)](#mcp-server-ohmybrain-mcp)
+[![3D Cortex: Three.js WebGL](https://img.shields.io/badge/3D%20Cortex-Axum%20%2B%20SSE-lightgrey.svg)](#3d-cortex-web-viewer)
+
+---
+
+## Why OhMyBrain
+
+**OhMyBrain** combines the data-safety and durability of multi-agent memory systems with sub-millisecond hybrid retrieval, strict token-budgeted context compilation, and a live 3D WebGL cortex:
+
+| Capability | Passive `.md` Vault | **OhMyBrain (Rust)** |
+| :--- | :--- | :--- |
+| **Storage & Indexing** | Full-folder re-reads on every query | **Incremental SQLite + FTS5** (`SHA-256` change tracking) |
+| **Retrieval** | Naive substring grep | **Hybrid Okapi BM25 + 1-Hop `[[wikilink]]` Graph Expansion + Biological Freshness** |
+| **Context Protection** | Prompt bloat & cross-project bleed | **Token-Budgeted Context Compiler** (`maxTokens` cap + `[source: path#section, updated]` citations) |
+| **Privacy Isolation** | All files exposed equally | **`visibility: private` / `untrusted` exclusion** from FTS5, search & compiled briefs |
+| **Concurrency Safety** | Silent overwrites | **SHA-256 optimistic locking** (`edit`) + **revision-tracked tasks** (`task`) |
+| **Decision Lifecycle** | Stale rules linger unnoticed | **`[ACTIVE]` / `[HYPOTHESIS]` / `[SUPERSEDED]` / `[REJECTED]`** tracking + **0–100 Anti-Rot `lint`** |
+| **Agent Integration** | Manual copy-paste | **Built-in Stdio MCP Server** (6 tools) with **Live SSE Synapse** pulses |
+| **Self-Updating** | Manual git pull | **`ohmybrain update`** (GitHub Releases + SHA-256 verification) |
+
+---
+
+## 60-Second Quickstart
+
+### Build from Source (Rust 1.75+)
+
+```bash
+git clone https://github.com/agnogad/ohmybrain.git
+cd ohmybrain
+cargo build --release
+```
+
+The single binary is at `target/release/ohmybrain` (with bundled SQLite + static `web/` assets).
+
+### Initialize & Launch 3D Cortex
+
+```bash
+# 1. Initialize a clean vault
+./target/release/ohmybrain --root ~/my-brain init --lang en
+
+# 2. Start the HTTP + SSE 3D Cortex viewer (http://127.0.0.1:4173)
+./target/release/ohmybrain --root ~/my-brain serve --port 4173
+```
+
+Keyboard shortcuts in the 3D Cortex UI:
+- **`M`** — Architectural Memory Strata (Core / Compiled Domains / Raw Captures)
+- **`H`** — Live Token-Budgeted Context Compiler & Health Radar (`0–100`)
+
+---
+
+## CLI Reference
+
+```bash
+ohmybrain --root <VAULT_PATH> <COMMAND>
+```
+
+| Command | Description |
+| :--- | :--- |
+| `init [--lang tr\|en]` | Initialize `core/`, `domains/`, `raw/captures/`, `tasks/`, and `brain.config.json` |
+| `sync` | Incrementally sync Markdown files into `.ohmybrain/index.db` (SQLite FTS5) |
+| `search <query> [--domain <slug>] [--limit N] [--json]` | Hybrid BM25 + 1-hop graph search |
+| `context [--domain <slug>] [--query <q>] [--max-tokens 1400] [--include-raw] [--json]` | Compile token-budgeted, source-cited context brief |
+| `lint [--json]` | Anti-rot diagnostics (`0–100` score, broken links, stale states, orphans, contradictions) |
+| `capture <text> [--domain <slug>] [--title <t>]` | Write an immutable note to `raw/captures/` and append to `log.md` |
+| `edit <path> --old <str> --new <str> [--expected-sha256 <hash>]` | Unique-target edit with optional SHA-256 conflict detection |
+| `task create\|update\|list` | Create or update revision-tracked tasks (`--expected-revision`) |
+| `mcp [--viewer-port 4173]` | Run stdio JSON-RPC 2.0 MCP server |
+| `serve [--port 4173] [--web-dir <path>]` | Start HTTP + SSE 3D Cortex server |
+| `update [--check]` | Check for or install the latest GitHub Release with SHA-256 verification |
+
+---
+
+## MCP Server (`ohmybrain mcp`)
+
+Works with Antigravity, Claude Code, Cursor, Windsurf, Codex, and any stdio MCP client:
+
+```json
+{
+  "mcpServers": {
+    "ohmybrain": {
+      "command": "/path/to/ohmybrain",
+      "args": ["--root", "/path/to/your-vault", "mcp"]
+    }
+  }
+}
+```
+
+### Exposed Tools (6)
+1. **`brain_search`** — Hybrid Okapi BM25 + 1-hop graph search (excludes `private`/`untrusted` notes)
+2. **`brain_context`** — Token-budgeted (`250–8000` tokens), domain-isolated, source-cited markdown brief
+3. **`brain_capture`** — Immutable raw capture into `raw/captures/` + `log.md` append
+4. **`brain_lint`** — 0–100 health score & anti-rot diagnostics
+5. **`brain_edit`** — SHA-256 optimistic-lock note editing
+6. **`brain_task`** — Revision-tracked task creation and status updates
+
+Every MCP tool call fires a non-blocking `POST /api/synapse` pulse to the local 3D Cortex viewer (`127.0.0.1:4173`), lighting up the exact nodes accessed by the agent in real time.
+
+---
+
+## 3D Cortex Web Viewer
+
+Powered by Rust `axum` + SSE (`/api/events`) and Three.js (`web/`):
+- `GET /api/graph` — Full node/edge graph, domain metadata, decision stats, health score
+- `GET /api/search` — Hybrid BM25 + 1-hop graph search
+- `GET /api/context` — Live token-budgeted context compilation
+- `GET /api/lint` — Detailed anti-rot diagnostics
+- `GET / PUT /api/file` — Read and save Markdown notes (with optional `expectedSha256`)
+- `POST /api/capture` — Quick capture into `raw/captures/`
+- `POST /api/domain` — Scaffold a new domain (`STATE.md`, `PLAYBOOK.md`, `DECISIONS.md`)
+- `GET /api/tasks` — List revision-tracked tasks
+- `POST /api/synapse` — Trigger live 3D cortical wave over SSE
+
+---
+
+## Auto-Update
+
+Check or install updates from GitHub Releases:
+
+```bash
+ohmybrain update --check   # Check if a newer release is available
+ohmybrain update           # Download platform binary, verify SHA-256, and replace in-place
+```
+
+`ohmybrain serve` also checks for updates at most once every 24 hours (cached in `.ohmybrain/update-check.json`) and prints a single-line notice if a newer release exists.
+
+---
+
+## Acknowledgments
+
+- Visual 3D Cortex frontend & Memory Strata / Context Compiler concepts inspired by [brain-os](https://github.com/onuracar-dev/brain-os).
+- Privacy isolation, SHA-256 optimistic locking, and revision-tracked task semantics inspired by `beyin` v3.
+
+## License
+
+[MIT](./LICENSE)
