@@ -685,12 +685,12 @@ pub fn load_snapshot(root: &Path) -> Result<BrainSnapshot, BrainError> {
         .query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))
         .unwrap_or(0);
 
-    let raw_captures = nodes.iter().filter(|n| n.layer == "raw").count();
+    let raw_count = nodes.iter().filter(|n| n.layer == "raw").count();
     let stats = BrainStats {
-        nodes: nodes.len(),
-        edges: edges.len(),
+        total_nodes: nodes.len(),
+        total_edges: edges.len(),
         domains: domains.len(),
-        raw_captures,
+        raw_count,
         private_nodes,
         tasks: task_count as usize,
     };

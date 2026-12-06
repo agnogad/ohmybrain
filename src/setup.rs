@@ -1,0 +1,166 @@
+use crate::init::init_vault;
+use serde_json::{json, Value};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+pub fn default_vault_path(explicit_root: &Path, root_was_default: bool) -> PathBuf {
+    if !root_was_default {
+        return explicit_root.canonicalize().unwrap_or_else(|_| explicit_root.to_path_buf());
+    }
+    if explicit_root.join("brain.config.json").exists() {
+        return explicit_root.canonicalize().unwrap_or_else(|_| explicit_root.to_path_buf());
+    }
+    if let Some(home) = home_dir() {
+        return home.join("ohmybrain-vault");
+    }
+    explicit_root.to_path_buf()
+}
+
+fn merge_json_mcp(cfg_path: &Path, exe: &str, vault_str: &str) -> Result<bool, String> {
+    let mut root_val: Value = if cfg_path.exists() {
+        let raw = fs::read_to_string(cfg_path).map_err(|e| e.to_string())?;
+        if raw.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(&raw).map_err(|e| format!("JSON parse error in {}: {}", cfg_path.display(), e))?
+        }
+    } else {
+        json!({})
+    };
+
+    let Some(obj) = root_val.as_object_mut() else {
+        return Err(format!("{} is not a JSON object", cfg_path.display()));
+    };
+    let servers = obj.entry("mcpServers").or_insert_with(|| json!({}));
+    let Some(servers_obj) = servers.as_object_mut() else {
+        return Err(format!("mcpServers in {} is not an object", cfg_path.display()));
+    };
+
+    servers_obj.insert(
+        "ohmybrain".to_string(),
+        json!({
+            "command": exe,
+            "args": ["--root", vault_str, "mcp"]
+        }),
+    );
+
+    let pretty = serde_json::to_string_pretty(&root_val).map_err(|e| e.to_string())?;
+    fs::write(cfg_path, format!("{}\n", pretty)).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+fn merge_codex_toml(cfg_path: &Path, exe: &str, vault_str: &str) -> Result<bool, String> {
+    if !cfg_path.exists() {
+        return Ok(false);
+    }
+    let raw = fs::read_to_string(cfg_path).map_err(|e| e.to_string())?;
+    if raw.contains("[mcp_servers.ohmybrain]") {
+        return Ok(false);
+    }
+    let exe_esc = exe.replace('\\', "\\\\");
+    let vault_esc = vault_str.replace('\\', "\\\\");
+    let block = format!(
+        "\n[mcp_servers.ohmybrain]\ncommand = \"{}\"\nargs = [\"--root\", \"{}\", \"mcp\"]\n",
+        exe_esc, vault_esc
+    );
+    let mut updated = raw;
+    if !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(&block);
+    fs::write(cfg_path, updated).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+pub fn run_setup(vault_root: &Path, lang: &str) -> Result<(), String> {
+    if !vault_root.exists() {
+        fs::create_dir_all(vault_root).map_err(|e| e.to_string())?;
+        println!("Created vault directory -> {}", vault_root.display());
+    }
+    if !vault_root.join("brain.config.json").exists() {
+        init_vault(vault_root, lang)?;
+        println!("Initialized vault -> {}", vault_root.display());
+    }
+
+    let skill_md = include_str!("../skills/ohmybrain/SKILL.md");
+    let vault_skill = vault_root.join(".agents/skills/ohmybrain/SKILL.md");
+    if let Some(p) = vault_skill.parent() {
+        fs::create_dir_all(p).map_err(|e| e.to_string())?;
+    }
+    fs::write(&vault_skill, skill_md).map_err(|e| e.to_string())?;
+    println!("[OK] Vault skill -> {}", vault_skill.display());
+
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "ohmybrain".into());
+    let vault_str = vault_root
+        .canonicalize()
+        .unwrap_or_else(|_| vault_root.to_path_buf())
+        .display()
+        .to_string();
+
+    if let Some(home) = home_dir() {
+        // 1. Install SKILL.md to detected agent skill roots
+        let skill_roots = [
+            home.join(".agents/skills"),
+            home.join(".gemini/skills"),
+            home.join(".gemini/antigravity/skills"),
+            home.join(".claude/skills"),
+            home.join(".codex/skills"),
+            home.join(".kiro/skills"),
+        ];
+        for root_dir in skill_roots {
+            if root_dir.parent().map(|p| p.exists()).unwrap_or(false) || root_dir.exists() {
+                let target_dir = root_dir.join("ohmybrain");
+                if fs::create_dir_all(&target_dir).is_ok() {
+                    let dest = target_dir.join("SKILL.md");
+                    if fs::write(&dest, skill_md).is_ok() {
+                        println!("[OK] Global skill -> {}", dest.display());
+                    }
+                }
+            }
+        }
+
+        // 2. Register MCP server in detected JSON configs
+        let mut json_targets = vec![
+            home.join(".claude.json"),
+            home.join(".gemini/settings.json"),
+            home.join(".gemini/antigravity/mcp_config.json"),
+            home.join(".cursor/mcp.json"),
+            home.join(".codeium/windsurf/mcp_config.json"),
+        ];
+        if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
+            json_targets.push(appdata.join("Claude/claude_desktop_config.json"));
+        }
+
+        for cfg in json_targets {
+            let should_write = cfg.exists() || cfg.parent().map(|p| p.exists()).unwrap_or(false);
+            if should_write {
+                match merge_json_mcp(&cfg, &exe, &vault_str) {
+                    Ok(true) => println!("[OK] MCP registered -> {}", cfg.display()),
+                    Ok(false) => {}
+                    Err(e) => eprintln!("[WARN] Skipped {}: {}", cfg.display(), e),
+                }
+            }
+        }
+
+        // 3. Register MCP server in Codex TOML if present
+        let codex_toml = home.join(".codex/config.toml");
+        if codex_toml.exists() {
+            match merge_codex_toml(&codex_toml, &exe, &vault_str) {
+                Ok(true) => println!("[OK] MCP registered -> {}", codex_toml.display()),
+                Ok(false) => println!("[OK] Codex MCP already present -> {}", codex_toml.display()),
+                Err(e) => eprintln!("[WARN] Skipped {}: {}", codex_toml.display(), e),
+            }
+        }
+    }
+
+    println!("\nSetup complete! Start 3D Cortex with:\n  \"{}\" --root \"{}\" serve", exe, vault_str);
+    Ok(())
+}

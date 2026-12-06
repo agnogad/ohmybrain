@@ -21,3 +21,5 @@ chrono = { version = "0.4", features = ["serde"] }
 walkdir = "2"
 regex = "1"
 futures = "0.3"
+rust-embed = "8"
+mime_guess = "2"

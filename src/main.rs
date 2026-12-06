@@ -7,6 +7,7 @@ mod model;
 mod parser;
 mod search;
 mod server;
+mod setup;
 mod updater;
 
 use clap::{Parser, Subcommand};
@@ -16,8 +17,8 @@ use std::process;
 #[derive(Parser)]
 #[command(name = "ohmybrain", version, about = "Rust-powered Local-First Cognitive OS, MCP Server & 3D Cortex")]
 struct Cli {
-    #[arg(long, env = "BRAIN_ROOT", default_value = ".")]
-    root: PathBuf,
+    #[arg(long, env = "BRAIN_ROOT")]
+    root: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Commands,
@@ -127,10 +128,10 @@ enum Commands {
         path: String,
         rating: String,
     },
-    /// Print ready-to-use MCP client configuration and optionally install SKILL.md
+    /// Auto-create vault if missing, install SKILL.md & register MCP across clients (Win/Mac/Linux)
     Setup {
-        #[arg(long)]
-        install_skill: bool,
+        #[arg(long, default_value = "en")]
+        lang: String,
     },
 }
 
@@ -160,35 +161,12 @@ enum TaskCmd {
     List,
 }
 
-fn resolve_web_dir(explicit: Option<PathBuf>, root: &PathBuf) -> PathBuf {
-    if let Some(p) = explicit {
-        return p;
-    }
-    let root_web = root.join("web");
-    if root_web.exists() {
-        return root_web;
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            let candidate = parent.join("web");
-            if candidate.exists() {
-                return candidate;
-            }
-            if let Some(gp) = parent.parent().and_then(|p| p.parent()) {
-                let candidate2 = gp.join("web");
-                if candidate2.exists() {
-                    return candidate2;
-                }
-            }
-        }
-    }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("web")
-}
-
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
-    let root = cli.root.canonicalize().unwrap_or_else(|_| cli.root.clone());
+    let root_was_default = cli.root.is_none();
+    let raw_root = cli.root.unwrap_or_else(|| PathBuf::from("."));
+    let root = raw_root.canonicalize().unwrap_or(raw_root);
 
     match cli.command {
         Commands::Init { lang } => {
@@ -362,8 +340,7 @@ async fn main() {
         Commands::Serve { port, web_dir } => {
             let root_clone = root.clone();
             std::thread::spawn(move || updater::maybe_notify_update(&root_clone));
-            let wd = resolve_web_dir(web_dir, &root);
-            if let Err(e) = server::serve(root, wd, port).await {
+            if let Err(e) = server::serve(root, web_dir, port).await {
                 eprintln!("Serve error: {}", e);
                 process::exit(1);
             }
@@ -423,44 +400,12 @@ async fn main() {
                 process::exit(1);
             }
         },
-        Commands::Setup { install_skill } => {
-            if install_skill {
-                let skill_md = include_str!("../skills/ohmybrain/SKILL.md");
-                let vault_skill = root.join(".agents/skills/ohmybrain/SKILL.md");
-                if let Some(parent) = vault_skill.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                if let Err(e) = std::fs::write(&vault_skill, skill_md) {
-                    eprintln!("Failed to write {}: {}", vault_skill.display(), e);
-                    process::exit(1);
-                }
-                println!("Installed skill -> {}", vault_skill.display());
-                if let Ok(home) = std::env::var("HOME") {
-                    for base in [".agents/skills/ohmybrain", ".gemini/skills/ohmybrain"] {
-                        let global_dir = PathBuf::from(&home).join(base);
-                        if global_dir.parent().map(|p| p.exists()).unwrap_or(false) {
-                            let _ = std::fs::create_dir_all(&global_dir);
-                            let dest = global_dir.join("SKILL.md");
-                            if std::fs::write(&dest, skill_md).is_ok() {
-                                println!("Installed global skill -> {}", dest.display());
-                            }
-                        }
-                    }
-                }
+        Commands::Setup { lang } => {
+            let target_vault = setup::default_vault_path(&root, root_was_default);
+            if let Err(e) = setup::run_setup(&target_vault, &lang) {
+                eprintln!("Setup error: {}", e);
+                process::exit(1);
             }
-            let exe = std::env::current_exe()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| "ohmybrain".into());
-            let cfg = serde_json::json!({
-                "mcpServers": {
-                    "ohmybrain": {
-                        "command": exe,
-                        "args": ["--root", root.display().to_string(), "mcp"]
-                    }
-                }
-            });
-            println!("\nAdd this to Claude Code / Cursor / Antigravity / Codex MCP config:\n");
-            println!("{}", serde_json::to_string_pretty(&cfg).unwrap());
         }
     }
 }

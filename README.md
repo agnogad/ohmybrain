@@ -1,7 +1,13 @@
-# OhMyBrain
+<p align="center">
+  <img src="docs/logo.svg" alt="OhMyBrain Logo" width="520" />
+</p>
 
 > **A Rust-powered, local-first Cognitive Operating System, SQLite FTS5 + Graph Engine, MCP Server & 3D Anatomical Cortex for AI coding agents.**  
-> Zero cloud. Zero API keys. Zero Python or Node.js runtime required. Single Rust binary + Markdown + Three.js WebGL.
+> Zero cloud. Zero API keys. Zero Python or Node.js runtime required. Single standalone Rust binary (`rust-embed` + bundled SQLite) for **Windows, macOS, and Linux**.
+
+<p align="center">
+  <img src="docs/cortex.png" alt="OhMyBrain — 3D Anatomical Cortex" width="100%" />
+</p>
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-d2c1a3.svg)](./LICENSE)
 [![Rust: 2021](https://img.shields.io/badge/Rust-2021%20Edition-orange.svg)](https://www.rust-lang.org/)
@@ -41,19 +47,30 @@ cargo build --release
 
 The single binary is at `target/release/ohmybrain` (with bundled SQLite + static `web/` assets).
 
-### Initialize & Launch 3D Cortex
+### One-Command Setup (Windows / macOS / Linux)
 
 ```bash
-# 1. Initialize a clean vault
-./target/release/ohmybrain --root ~/my-brain init --lang en
+# Auto-creates ~/ohmybrain-vault (if missing), installs SKILL.md,
+# and registers MCP in Claude Code, Gemini/Antigravity, Codex, Cursor & Windsurf
+./target/release/ohmybrain setup --lang en
 
-# 2. Start the HTTP + SSE 3D Cortex viewer (http://127.0.0.1:4173)
-./target/release/ohmybrain --root ~/my-brain serve --port 4173
+# Start the 3D Cortex viewer (http://127.0.0.1:4173 — assets are embedded in the binary)
+./target/release/ohmybrain --root ~/ohmybrain-vault serve --port 4173
 ```
 
-Keyboard shortcuts in the 3D Cortex UI:
-- **`M`** — Architectural Memory Strata (Core / Compiled Domains / Raw Captures)
-- **`H`** — Live Token-Budgeted Context Compiler & Health Radar (`0–100`)
+---
+
+## Visual Architecture
+
+### Architectural Memory Strata (`M` key)
+<p align="center">
+  <img src="docs/strata.png" alt="OhMyBrain — 3D Architectural Memory Strata" width="100%" />
+</p>
+
+### Live Token-Budgeted Context Compiler & Health Radar (`H` key)
+<p align="center">
+  <img src="docs/compiler.png" alt="OhMyBrain — Live Context Compiler and Health Radar" width="100%" />
+</p>
 
 ---
 
@@ -76,7 +93,7 @@ ohmybrain --root <VAULT_PATH> <COMMAND>
 | `receipt --event-id <id> --summary <s>` | Submit an idempotent source-linked session receipt |
 | `recap [--days 7] [--json]` | Show source-linked session receipts |
 | `feedback <path> <ok\|wrong\|stale>` | Tune future search ranking for a note |
-| `setup [--install-skill]` | Print ready-to-use MCP config JSON and install [`SKILL.md`](./skills/ohmybrain/SKILL.md) |
+| `setup [--lang en\|tr]` | Auto-create vault if missing, install [`SKILL.md`](./skills/ohmybrain/SKILL.md) & register MCP across clients |
 | `mcp [--viewer-port 4173]` | Run stdio JSON-RPC 2.0 MCP server (9 tools) |
 | `serve [--port 4173] [--web-dir <path>]` | Start HTTP + SSE 3D Cortex server |
 | `update [--check]` | Check for or install the latest GitHub Release with SHA-256 verification |

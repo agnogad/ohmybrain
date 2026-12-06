@@ -154,10 +154,10 @@ pub struct DocContent {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct BrainStats {
-    pub nodes: usize,
-    pub edges: usize,
+    pub total_nodes: usize,
+    pub total_edges: usize,
     pub domains: usize,
-    pub raw_captures: usize,
+    pub raw_count: usize,
     pub private_nodes: usize,
     pub tasks: usize,
 }

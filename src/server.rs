@@ -8,13 +8,14 @@ use crate::model::{Node, SynapseEvent};
 use crate::parser::{parse_frontmatter, sha256_hex};
 use crate::search::hybrid_search;
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode, Uri};
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{IntoResponse, Json};
+use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use chrono::Utc;
 use futures::stream::Stream;
+use rust_embed::RustEmbed;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -535,7 +536,34 @@ async fn api_feedback(
     }
 }
 
-pub async fn serve(root: PathBuf, web_dir: PathBuf, port: u16) -> Result<(), String> {
+#[derive(RustEmbed)]
+#[folder = "web/"]
+struct WebAssets;
+
+async fn serve_embedded(uri: Uri) -> Response {
+    let raw_path = uri.path().trim_start_matches('/');
+    let path = if raw_path.is_empty() { "index.html" } else { raw_path };
+    match WebAssets::get(path) {
+        Some(content) => {
+            let mime = mime_guess::from_path(path).first_or_octet_stream();
+            (
+                [(header::CONTENT_TYPE, mime.as_ref().to_string())],
+                content.data.into_owned(),
+            )
+                .into_response()
+        }
+        None => match WebAssets::get("index.html") {
+            Some(idx) => (
+                [(header::CONTENT_TYPE, "text/html; charset=utf-8".to_string())],
+                idx.data.into_owned(),
+            )
+                .into_response(),
+            None => (StatusCode::NOT_FOUND, "Not found").into_response(),
+        },
+    }
+}
+
+pub async fn serve(root: PathBuf, web_dir: Option<PathBuf>, port: u16) -> Result<(), String> {
     let _ = sync_vault(&root);
     let (tx, _) = broadcast::channel(64);
     let state = AppState {
@@ -563,7 +591,7 @@ pub async fn serve(root: PathBuf, web_dir: PathBuf, port: u16) -> Result<(), Str
         }
     });
 
-    let app = Router::new()
+    let api_router = Router::new()
         .route("/api/events", get(api_events))
         .route("/api/graph", get(api_graph))
         .route("/api/search", get(api_search))
@@ -576,10 +604,15 @@ pub async fn serve(root: PathBuf, web_dir: PathBuf, port: u16) -> Result<(), Str
         .route("/api/tasks", get(api_tasks))
         .route("/api/recap", get(api_recap))
         .route("/api/receipts", post(api_receipt_post))
-        .route("/api/feedback", post(api_feedback))
-        .fallback_service(ServeDir::new(web_dir).append_index_html_on_directories(true))
-        .layer(CorsLayer::permissive())
-        .with_state(state);
+        .route("/api/feedback", post(api_feedback));
+
+    let app = if let Some(dir) = web_dir.filter(|d| d.exists()) {
+        api_router.fallback_service(ServeDir::new(dir).append_index_html_on_directories(true))
+    } else {
+        api_router.fallback(serve_embedded)
+    }
+    .layer(CorsLayer::permissive())
+    .with_state(state);
 
     let addr = format!("127.0.0.1:{}", port);
     let listener = tokio::net::TcpListener::bind(&addr)
