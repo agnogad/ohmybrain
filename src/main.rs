@@ -102,6 +102,33 @@ enum Commands {
         #[arg(long)]
         repo: Option<String>,
     },
+    /// Submit an idempotent source-linked session receipt
+    Receipt {
+        #[arg(long)]
+        event_id: String,
+        #[arg(long, default_value = "cli")]
+        harness: String,
+        #[arg(long, default_value = "default")]
+        session: String,
+        #[arg(long)]
+        summary: String,
+        #[arg(long = "ref")]
+        refs: Vec<String>,
+    },
+    /// Show source-linked session receipts from the last N days
+    Recap {
+        #[arg(long, default_value_t = 7)]
+        days: i64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Record retrieval feedback (ok | wrong | stale) for a note
+    Feedback {
+        path: String,
+        rating: String,
+    },
+    /// Print ready-to-use MCP client configuration snippet
+    Setup,
 }
 
 #[derive(Subcommand)]
@@ -124,6 +151,8 @@ enum TaskCmd {
         status: Option<String>,
         #[arg(long)]
         owner: Option<String>,
+        #[arg(long = "evidence-ref")]
+        evidence_refs: Vec<String>,
     },
     List,
 }
@@ -298,13 +327,21 @@ async fn main() {
                 expected_revision,
                 status,
                 owner,
-            } => match db::update_task(&root, &id, expected_revision, status.as_deref(), owner.as_deref()) {
-                Ok(t) => println!("{}", serde_json::to_string_pretty(&t).unwrap()),
-                Err(e) => {
-                    eprintln!("Error: {}", e);
-                    process::exit(1);
+                evidence_refs,
+            } => {
+                let ev_opt = if evidence_refs.is_empty() {
+                    None
+                } else {
+                    Some(evidence_refs.as_slice())
+                };
+                match db::update_task(&root, &id, expected_revision, status.as_deref(), owner.as_deref(), ev_opt) {
+                    Ok(t) => println!("{}", serde_json::to_string_pretty(&t).unwrap()),
+                    Err(e) => {
+                        eprintln!("Error: {}", e);
+                        process::exit(1);
+                    }
                 }
-            },
+            }
             TaskCmd::List => match db::list_tasks(&root) {
                 Ok(tasks) => println!("{}", serde_json::to_string_pretty(&tasks).unwrap()),
                 Err(e) => {
@@ -333,6 +370,70 @@ async fn main() {
                 eprintln!("Update error: {}", e);
                 process::exit(1);
             }
+        }
+        Commands::Receipt {
+            event_id,
+            harness,
+            session,
+            summary,
+            refs,
+        } => match db::submit_receipt(&root, &event_id, &harness, &session, &summary, &refs) {
+            Ok((item, created)) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "created": created, "receipt": item })).unwrap()
+                );
+            }
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                process::exit(1);
+            }
+        },
+        Commands::Recap { days, json } => match db::list_recap(&root, days) {
+            Ok(items) => {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&items).unwrap());
+                } else if items.is_empty() {
+                    println!("No receipts in the last {} days.", days);
+                } else {
+                    for r in items {
+                        println!(
+                            "- [{}] ({}/{}) {} · refs: {}",
+                            &r.created_at[..10.min(r.created_at.len())],
+                            r.harness,
+                            r.session,
+                            r.summary,
+                            r.refs.join(", ")
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                process::exit(1);
+            }
+        },
+        Commands::Feedback { path, rating } => match db::record_feedback(&root, &path, &rating) {
+            Ok(score) => println!("Feedback recorded for {} -> multiplier {:.2}", path, score),
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                process::exit(1);
+            }
+        },
+        Commands::Setup => {
+            let exe = std::env::current_exe()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "ohmybrain".into());
+            let cfg = serde_json::json!({
+                "mcpServers": {
+                    "ohmybrain": {
+                        "command": exe,
+                        "args": ["--root", root.display().to_string(), "mcp"]
+                    }
+                }
+            });
+            println!("Add this to Claude Code / Cursor / Antigravity / Codex MCP config:\n");
+            println!("{}", serde_json::to_string_pretty(&cfg).unwrap());
         }
     }
 }
@@ -398,10 +499,10 @@ mod tests {
         let t = db::create_task(&dir, "T-1", "Build Rust core", "agno", "01-main", "details").unwrap();
         assert_eq!(t.revision, 1);
 
-        let bad = db::update_task(&dir, "T-1", 99, Some("done"), None);
+        let bad = db::update_task(&dir, "T-1", 99, Some("done"), None, None);
         assert!(matches!(bad, Err(db::BrainError::Conflict(_))));
 
-        let good = db::update_task(&dir, "T-1", 1, Some("done"), None).unwrap();
+        let good = db::update_task(&dir, "T-1", 1, Some("done"), None, None).unwrap();
         assert_eq!(good.revision, 2);
         assert_eq!(good.status, "done");
         let _ = fs::remove_dir_all(dir);
@@ -413,5 +514,94 @@ mod tests {
         assert!(updater::is_newer("0.1.1", "0.1.0"));
         assert!(!updater::is_newer("v0.1.0", "0.1.0"));
         assert!(!updater::is_newer("0.0.9", "0.1.0"));
+    }
+
+    #[test]
+    fn test_code_block_wikilinks_ignored() {
+        let dir = temp_vault("code_links");
+        let note = "---\ntitle: \"Syntax\"\nupdated: 2026-12-07\n---\n\nInline `[[fake.tldr]]` and:\n\n```\n[[also_fake]]\n```\n\nReal: [[core/handoff]]\n";
+        fs::write(dir.join("domains/01-main/SYNTAX.md"), note).unwrap();
+
+        let snap = db::load_snapshot(&dir).unwrap();
+        let rep = lint::lint_brain(&snap);
+        assert_eq!(rep.summary.errors, 0, "code-block wikilinks should not trigger broken link errors");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_aliases_and_rejected_validity() {
+        let dir = temp_vault("aliases_rejected");
+        let person = "---\ntitle: \"Ayse Yilmaz\"\naliases: [\"Ayse Hoca\", \"mentor\"]\nupdated: 2026-12-07\n---\n\n# Ayse Yilmaz\n\nDanisman.\n";
+        let rejected = "---\ntitle: \"Bad Guess\"\nvalidity: rejected\nupdated: 2026-12-07\n---\n\n# Bad Guess\n\nuniqrejectedtoken99\n";
+        fs::write(dir.join("domains/01-main/PERSON.md"), person).unwrap();
+        fs::write(dir.join("domains/01-main/REJECTED.md"), rejected).unwrap();
+
+        let snap = db::load_snapshot(&dir).unwrap();
+        let hit_alias = search::hybrid_search(&snap, "mentor", None, 5);
+        assert!(hit_alias.hits.iter().any(|h| h.id == "domains/01-main/PERSON"));
+
+        let hit_rej = search::hybrid_search(&snap, "uniqrejectedtoken99", None, 5);
+        assert!(hit_rej.hits.is_empty(), "rejected note must be excluded from search");
+
+        let ctx = compiler::compile_context(&snap, Some("01-main"), Some("uniqrejectedtoken99"), 1400, true, false);
+        assert!(!ctx.included_nodes.iter().any(|id| id.contains("REJECTED")));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_receipt_recap_feedback_and_strict_evidence() {
+        let dir = temp_vault("receipt_ev");
+        let (r1, created1) = db::submit_receipt(
+            &dir,
+            "ev-100",
+            "claude",
+            "sess-1",
+            "Verified core",
+            &["domains/01-main/STATE.md".into()],
+        )
+        .unwrap();
+        assert!(created1);
+        let (r2, created2) = db::submit_receipt(
+            &dir,
+            "ev-100",
+            "claude",
+            "sess-1",
+            "Duplicate",
+            &["domains/01-main/STATE.md".into()],
+        )
+        .unwrap();
+        assert!(!created2);
+        assert_eq!(r1.summary, r2.summary);
+
+        let recap = db::list_recap(&dir, 7).unwrap();
+        assert_eq!(recap.len(), 1);
+
+        let fb_up = db::record_feedback(&dir, "domains/01-main/STATE.md", "ok").unwrap();
+        assert!(fb_up > 1.0);
+
+        let _ = db::create_task(&dir, "T-2", "Strict Task", "agno", "01-main", "work").unwrap();
+        let missing_ev = db::update_task(
+            &dir,
+            "T-2",
+            1,
+            Some("done"),
+            None,
+            Some(&["domains/01-main/NONEXISTENT.md".into()]),
+        );
+        assert!(matches!(missing_ev, Err(db::BrainError::NotFound(_))));
+
+        let valid_ev = db::update_task(
+            &dir,
+            "T-2",
+            1,
+            Some("done"),
+            None,
+            Some(&["domains/01-main/STATE.md".into()]),
+        );
+        assert!(valid_ev.is_ok());
+
+        let fts = db::fts_candidates(&dir, &["rust".into()], 10);
+        assert!(!fts.is_empty(), "SQLite FTS5 should return matching candidates");
+        let _ = fs::remove_dir_all(dir);
     }
 }

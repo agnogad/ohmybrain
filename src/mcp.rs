@@ -1,5 +1,8 @@
 use crate::compiler::compile_context;
-use crate::db::{capture_memory, create_task, load_snapshot, note_edit, update_task};
+use crate::db::{
+    capture_memory, create_task, list_recap, load_snapshot, note_edit, record_feedback,
+    submit_receipt, update_task,
+};
 use crate::lint::lint_brain;
 use crate::search::hybrid_search;
 use serde_json::{json, Value};
@@ -104,9 +107,47 @@ fn tool_definitions() -> Value {
                     "domain": { "type": "string" },
                     "body": { "type": "string" },
                     "expectedRevision": { "type": "number" },
-                    "status": { "type": "string" }
+                    "status": { "type": "string" },
+                    "evidenceRefs": { "type": "array", "items": { "type": "string" } }
                 },
                 "required": ["action", "id"]
+            }
+        },
+        {
+            "name": "brain_receipt",
+            "description": "Submit an idempotent source-linked session receipt with referenced vault files.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "eventId": { "type": "string" },
+                    "harness": { "type": "string" },
+                    "session": { "type": "string" },
+                    "summary": { "type": "string" },
+                    "refs": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["eventId", "summary"]
+            }
+        },
+        {
+            "name": "brain_recap",
+            "description": "List source-linked session receipts from the last N days.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "days": { "type": "number", "description": "Lookback days (default 7)." }
+                }
+            }
+        },
+        {
+            "name": "brain_feedback",
+            "description": "Record retrieval feedback (ok | wrong | stale) for a note to tune future search ranking.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "rating": { "type": "string", "enum": ["ok", "wrong", "stale"] }
+                },
+                "required": ["path", "rating"]
             }
         }
     ])
@@ -227,11 +268,50 @@ fn handle_tool_call(root: &Path, viewer_port: u16, name: &str, args: &Value) -> 
                     let rev = args.get("expectedRevision").and_then(|v| v.as_i64()).unwrap_or(1);
                     let status = args.get("status").and_then(|v| v.as_str());
                     let owner = args.get("owner").and_then(|v| v.as_str());
-                    let item = update_task(root, id, rev, status, owner).map_err(|e| e.to_string())?;
+                    let ev_refs: Option<Vec<String>> = args
+                        .get("evidenceRefs")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect());
+                    let item = update_task(root, id, rev, status, owner, ev_refs.as_deref())
+                        .map_err(|e| e.to_string())?;
                     Ok(serde_json::to_string_pretty(&item).unwrap_or_default())
                 }
                 _ => Err("Unknown task action; expected 'create' or 'update'".into()),
             }
+        }
+        "brain_receipt" => {
+            let event_id = args.get("eventId").and_then(|v| v.as_str()).unwrap_or("");
+            let harness = args.get("harness").and_then(|v| v.as_str()).unwrap_or("mcp");
+            let session = args.get("session").and_then(|v| v.as_str()).unwrap_or("default");
+            let summary = args.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+            let refs: Vec<String> = args
+                .get("refs")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let (item, created) = submit_receipt(root, event_id, harness, session, summary, &refs)
+                .map_err(|e| e.to_string())?;
+            fire_synapse(
+                viewer_port,
+                json!({
+                    "source": harness,
+                    "action": "receipt",
+                    "nodeIds": refs.iter().map(|r| r.trim_end_matches(".md").to_string()).collect::<Vec<_>>(),
+                    "summary": format!("MCP receipt → {}", summary.chars().take(48).collect::<String>())
+                }),
+            );
+            Ok(json!({ "ok": true, "created": created, "receipt": item }).to_string())
+        }
+        "brain_recap" => {
+            let days = args.get("days").and_then(|v| v.as_i64()).unwrap_or(7);
+            let items = list_recap(root, days).map_err(|e| e.to_string())?;
+            Ok(serde_json::to_string_pretty(&items).unwrap_or_default())
+        }
+        "brain_feedback" => {
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let rating = args.get("rating").and_then(|v| v.as_str()).unwrap_or("ok");
+            let score = record_feedback(root, path, rating).map_err(|e| e.to_string())?;
+            Ok(json!({ "ok": true, "path": path, "rating": rating, "feedbackScore": score }).to_string())
         }
         _ => Err(format!("Unknown tool: {}", name)),
     }

@@ -1,7 +1,7 @@
 use crate::compiler::compile_context;
 use crate::db::{
-    capture_memory, create_domain, list_tasks, load_snapshot, safe_resolve_path, sync_vault,
-    BrainError,
+    capture_memory, create_domain, list_recap, list_tasks, load_snapshot, record_feedback,
+    safe_resolve_path, submit_receipt, sync_vault, BrainError,
 };
 use crate::lint::lint_brain;
 use crate::model::{Node, SynapseEvent};
@@ -445,14 +445,123 @@ async fn api_tasks(State(state): State<AppState>) -> impl IntoResponse {
     }
 }
 
+#[derive(Deserialize)]
+struct RecapParams {
+    days: Option<i64>,
+}
+
+async fn api_recap(
+    State(state): State<AppState>,
+    Query(params): Query<RecapParams>,
+) -> impl IntoResponse {
+    match list_recap(&state.root, params.days.unwrap_or(7)) {
+        Ok(receipts) => (StatusCode::OK, Json(json!({ "receipts": receipts }))),
+        Err(e) => err_resp(e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReceiptPayload {
+    event_id: String,
+    harness: Option<String>,
+    session: Option<String>,
+    summary: String,
+    refs: Option<Vec<String>>,
+}
+
+async fn api_receipt_post(
+    State(state): State<AppState>,
+    Json(payload): Json<ReceiptPayload>,
+) -> impl IntoResponse {
+    let refs = payload.refs.unwrap_or_default();
+    let harness = payload.harness.unwrap_or_else(|| "api".into());
+    let session = payload.session.unwrap_or_else(|| "default".into());
+    match submit_receipt(
+        &state.root,
+        &payload.event_id,
+        &harness,
+        &session,
+        &payload.summary,
+        &refs,
+    ) {
+        Ok((item, created)) => {
+            state.record_and_broadcast(SynapseEvent {
+                id: String::new(),
+                timestamp: String::new(),
+                source: harness,
+                action: "receipt".into(),
+                query: String::new(),
+                domain: "all".into(),
+                tokens: None,
+                node_ids: refs
+                    .iter()
+                    .map(|r| r.trim_end_matches(".md").to_string())
+                    .collect(),
+                summary: format!(
+                    "receipt → {}",
+                    payload.summary.chars().take(42).collect::<String>()
+                ),
+            });
+            (
+                if created {
+                    StatusCode::CREATED
+                } else {
+                    StatusCode::OK
+                },
+                Json(json!({ "ok": true, "created": created, "receipt": item })),
+            )
+        }
+        Err(e) => err_resp(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct FeedbackPayload {
+    path: String,
+    rating: String,
+}
+
+async fn api_feedback(
+    State(state): State<AppState>,
+    Json(payload): Json<FeedbackPayload>,
+) -> impl IntoResponse {
+    match record_feedback(&state.root, &payload.path, &payload.rating) {
+        Ok(score) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "path": payload.path, "feedbackScore": score })),
+        ),
+        Err(e) => err_resp(e),
+    }
+}
+
 pub async fn serve(root: PathBuf, web_dir: PathBuf, port: u16) -> Result<(), String> {
     let _ = sync_vault(&root);
     let (tx, _) = broadcast::channel(64);
     let state = AppState {
-        root,
-        tx,
+        root: root.clone(),
+        tx: tx.clone(),
         recent_synapses: Arc::new(Mutex::new(VecDeque::new())),
     };
+
+    // Background incremental watcher: detects external edits (Obsidian/editor) every 2s
+    let watch_root = root.clone();
+    let watch_tx = tx.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+        loop {
+            interval.tick().await;
+            let r = watch_root.clone();
+            if let Ok(Ok((upd, _, rem))) = tokio::task::spawn_blocking(move || sync_vault(&r)).await {
+                if upd > 0 || rem > 0 {
+                    let _ = watch_tx.send((
+                        "brain-updated".to_string(),
+                        json!({ "updated": upd, "removed": rem }).to_string(),
+                    ));
+                }
+            }
+        }
+    });
 
     let app = Router::new()
         .route("/api/events", get(api_events))
@@ -465,6 +574,9 @@ pub async fn serve(root: PathBuf, web_dir: PathBuf, port: u16) -> Result<(), Str
         .route("/api/capture", post(api_capture))
         .route("/api/domain", post(api_domain))
         .route("/api/tasks", get(api_tasks))
+        .route("/api/recap", get(api_recap))
+        .route("/api/receipts", post(api_receipt_post))
+        .route("/api/feedback", post(api_feedback))
         .fallback_service(ServeDir::new(web_dir).append_index_html_on_directories(true))
         .layer(CorsLayer::permissive())
         .with_state(state);

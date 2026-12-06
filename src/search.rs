@@ -20,7 +20,7 @@ fn role_weight(role: &str) -> f64 {
 }
 
 fn is_searchable(node: &Node) -> bool {
-    node.visibility != "private" && node.visibility != "untrusted"
+    node.visibility != "private" && node.visibility != "untrusted" && node.validity != "rejected"
 }
 
 fn make_snippet(body: &str, terms: &[String]) -> String {
@@ -138,6 +138,11 @@ pub fn hybrid_search(
                 *tf.entry(t).or_insert(0.0) += 2.2;
             }
         }
+        for alias in &node.aliases {
+            for t in tokenize(alias) {
+                *tf.entry(t).or_insert(0.0) += 2.6;
+            }
+        }
         for t in tokenize(body) {
             *tf.entry(t).or_insert(0.0) += 1.0;
         }
@@ -230,7 +235,7 @@ pub fn hybrid_search(
         }
 
         let fresh_mult = 0.75 + 0.25 * node.freshness;
-        let total = (bm25 + g_boost) * role_weight(&node.role) * fresh_mult;
+        let total = (bm25 + g_boost) * role_weight(&node.role) * fresh_mult * node.feedback_score;
 
         let doc = snapshot.docs.get(&node.id);
         let best_section = doc

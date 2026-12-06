@@ -45,6 +45,9 @@ pub struct Node {
     pub role: String,
     pub priority: Option<String>,
     pub visibility: String,
+    pub validity: String,
+    pub aliases: Vec<String>,
+    pub feedback_score: f64,
     pub updated: String,
     pub mtime_ms: u64,
     pub sha256: String,
@@ -286,4 +289,15 @@ pub struct SynapseEvent {
     pub tokens: Option<usize>,
     pub node_ids: Vec<String>,
     pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReceiptItem {
+    pub event_id: String,
+    pub harness: String,
+    pub session: String,
+    pub summary: String,
+    pub refs: Vec<String>,
+    pub created_at: String,
 }

@@ -311,6 +311,33 @@ pub fn extract_sections(body: &str, fallback_heading: &str) -> Vec<Section> {
     sections
 }
 
+fn strip_code_spans(content: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut in_fence = false;
+    for line in content.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            out.push('\n');
+            continue;
+        }
+        if in_fence {
+            out.push('\n');
+            continue;
+        }
+        let mut in_inline = false;
+        for ch in line.chars() {
+            if ch == '`' {
+                in_inline = !in_inline;
+            } else if !in_inline {
+                out.push(ch);
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
 pub fn extract_links(content: &str) -> (Vec<TypedLink>, Vec<String>) {
     static TYPED_RE: OnceLock<Regex> = OnceLock::new();
     static PLAIN_RE: OnceLock<Regex> = OnceLock::new();
@@ -321,13 +348,14 @@ pub fn extract_links(content: &str) -> (Vec<TypedLink>, Vec<String>) {
     let plain_re =
         PLAIN_RE.get_or_init(|| Regex::new(r"\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]").unwrap());
 
+    let clean_content = strip_code_spans(content);
     let mut typed = Vec::new();
     let mut typed_targets = HashSet::new();
 
-    for cap in typed_re.captures_iter(content) {
+    for cap in typed_re.captures_iter(&clean_content) {
         let relation = cap[1].trim().to_lowercase();
         let target = cap[2].trim().trim_end_matches(".md").to_string();
-        if !target.is_empty() {
+        if !target.is_empty() && !target.contains("...") {
             typed_targets.insert(target.clone());
             typed.push(TypedLink { target, relation });
         }
@@ -335,9 +363,13 @@ pub fn extract_links(content: &str) -> (Vec<TypedLink>, Vec<String>) {
 
     let mut plain = Vec::new();
     let mut seen_plain = HashSet::new();
-    for cap in plain_re.captures_iter(content) {
+    for cap in plain_re.captures_iter(&clean_content) {
         let target = cap[1].trim().trim_end_matches(".md").to_string();
-        if !target.is_empty() && !typed_targets.contains(&target) && seen_plain.insert(target.clone()) {
+        if !target.is_empty()
+            && !target.contains("...")
+            && !typed_targets.contains(&target)
+            && seen_plain.insert(target.clone())
+        {
             plain.push(target);
         }
     }

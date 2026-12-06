@@ -576,13 +576,19 @@ async function saveCurrentDoc() {
   const res = await fetch('/api/file', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ path: currentDoc.path, raw: readerEditor.value }),
+    body: JSON.stringify({
+      path: currentDoc.path,
+      raw: readerEditor.value,
+      expectedSha256: currentDoc.sha256 || null,
+    }),
   });
   if (res.ok) {
     setEditMode(false);
     await loadGraph(currentDoc.id);
     await openNodeById(currentDoc.id, false);
     showToast(t().saved);
+  } else if (res.status === 409) {
+    showToast('SHA-256 Conflict: file changed externally');
   } else {
     showToast(t().saveErr);
   }

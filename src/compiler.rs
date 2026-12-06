@@ -104,8 +104,8 @@ pub fn compile_context(
     let mut candidates: Vec<Candidate> = Vec::new();
 
     for node in &snapshot.nodes {
-        // Privacy & untrusted isolation
-        if node.visibility == "private" || node.visibility == "untrusted" {
+        // Privacy, untrusted & rejected isolation
+        if node.visibility == "private" || node.visibility == "untrusted" || node.validity == "rejected" {
             continue;
         }
         if !include_raw && node.layer == "raw" {
@@ -142,9 +142,10 @@ pub fn compile_context(
                 1.0
             };
 
-            let score = (role_priority(&node.role) * domain_bonus * (0.6 + 0.4 * node.freshness))
+            let score = ((role_priority(&node.role) * domain_bonus * (0.6 + 0.4 * node.freshness))
                 + boost * 0.45
-                + term_hits * 0.8;
+                + term_hits * 0.8)
+                * node.feedback_score;
 
             let rendered = format_block(&node.path, &sec.heading, &node.updated, &sec.text);
             let tokens = estimate_tokens(&rendered);

@@ -89,6 +89,8 @@ pub fn open_db(root: &Path) -> Result<Connection, BrainError> {
             layer TEXT NOT NULL,
             role TEXT NOT NULL,
             visibility TEXT NOT NULL,
+            validity TEXT NOT NULL DEFAULT 'valid',
+            aliases TEXT NOT NULL DEFAULT '',
             updated TEXT NOT NULL,
             mtime_ms INTEGER NOT NULL,
             words INTEGER NOT NULL,
@@ -115,8 +117,27 @@ pub fn open_db(root: &Path) -> Result<Connection, BrainError> {
             path TEXT NOT NULL,
             updated TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS receipts (
+            event_id TEXT PRIMARY KEY,
+            harness TEXT NOT NULL,
+            session TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            refs TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS feedback (
+            node_id TEXT PRIMARY KEY,
+            ok_count INTEGER NOT NULL DEFAULT 0,
+            wrong_count INTEGER NOT NULL DEFAULT 0,
+            stale_count INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL
+        );
         ",
     )?;
+    let _ = conn.execute("ALTER TABLE files ADD COLUMN validity TEXT NOT NULL DEFAULT 'valid'", []);
+    let _ = conn.execute("ALTER TABLE files ADD COLUMN aliases TEXT NOT NULL DEFAULT ''", []);
     Ok(conn)
 }
 
@@ -207,6 +228,12 @@ pub fn sync_vault(root: &Path) -> Result<(usize, usize, usize), BrainError> {
             .get_str("visibility")
             .unwrap_or("internal")
             .to_lowercase();
+        let validity = fm
+            .get_str("validity")
+            .unwrap_or("valid")
+            .to_lowercase();
+        let aliases_list = fm.get_list("aliases");
+        let aliases_joined = aliases_list.join(" | ");
         let updated = fm
             .get_str("updated")
             .or_else(|| fm.get_str("date"))
@@ -218,14 +245,20 @@ pub fn sync_vault(root: &Path) -> Result<(usize, usize, usize), BrainError> {
             });
         let words = body.split_whitespace().count();
         let tags = fm.get_list("tags").join(" ");
+        let fts_tags = if aliases_list.is_empty() {
+            tags.clone()
+        } else {
+            format!("{} {}", tags, aliases_list.join(" "))
+        };
 
         tx.execute(
-            "INSERT INTO files (id, path, sha256, title, cluster, layer, role, visibility, updated, mtime_ms, words, tags, body)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            "INSERT INTO files (id, path, sha256, title, cluster, layer, role, visibility, validity, aliases, updated, mtime_ms, words, tags, body)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(id) DO UPDATE SET
                 path=excluded.path, sha256=excluded.sha256, title=excluded.title,
                 cluster=excluded.cluster, layer=excluded.layer, role=excluded.role,
-                visibility=excluded.visibility, updated=excluded.updated, mtime_ms=excluded.mtime_ms,
+                visibility=excluded.visibility, validity=excluded.validity, aliases=excluded.aliases,
+                updated=excluded.updated, mtime_ms=excluded.mtime_ms,
                 words=excluded.words, tags=excluded.tags, body=excluded.body",
             params![
                 id,
@@ -236,6 +269,8 @@ pub fn sync_vault(root: &Path) -> Result<(usize, usize, usize), BrainError> {
                 cls.layer,
                 cls.role,
                 visibility,
+                validity,
+                aliases_joined,
                 updated,
                 mtime_ms as i64,
                 words as i64,
@@ -245,10 +280,10 @@ pub fn sync_vault(root: &Path) -> Result<(usize, usize, usize), BrainError> {
         )?;
 
         tx.execute("DELETE FROM files_fts WHERE id = ?1", params![id])?;
-        if visibility != "private" && visibility != "untrusted" {
+        if visibility != "private" && visibility != "untrusted" && validity != "rejected" {
             tx.execute(
                 "INSERT INTO files_fts (id, title, path, tags, body) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![id, title, rel, tags, body],
+                params![id, title, rel, fts_tags, body],
             )?;
         }
 
@@ -332,8 +367,25 @@ pub fn load_snapshot(root: &Path) -> Result<BrainSnapshot, BrainError> {
     let mut decision_stats = DecisionStats::default();
     let mut private_nodes = 0usize;
 
+    let mut fb_map: HashMap<String, f64> = HashMap::new();
+    if let Ok(mut fb_stmt) = conn.prepare("SELECT node_id, ok_count, wrong_count, stale_count FROM feedback") {
+        if let Ok(fb_rows) = fb_stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        }) {
+            for r in fb_rows.flatten() {
+                let score = (1.0 + 0.15 * r.1 as f64 - 0.35 * r.2 as f64 - 0.20 * r.3 as f64).clamp(0.35, 1.5);
+                fb_map.insert(r.0, score);
+            }
+        }
+    }
+
     let mut stmt = conn.prepare(
-        "SELECT id, path, sha256, title, cluster, layer, role, visibility, updated, mtime_ms, words, tags, body FROM files",
+        "SELECT id, path, sha256, title, cluster, layer, role, visibility, validity, aliases, updated, mtime_ms, words, tags, body FROM files",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok((
@@ -346,16 +398,33 @@ pub fn load_snapshot(root: &Path) -> Result<BrainSnapshot, BrainError> {
             r.get::<_, String>(6)?,
             r.get::<_, String>(7)?,
             r.get::<_, String>(8)?,
-            r.get::<_, i64>(9)? as u64,
-            r.get::<_, i64>(10)? as usize,
-            r.get::<_, String>(11)?,
-            r.get::<_, String>(12)?,
+            r.get::<_, String>(9)?,
+            r.get::<_, String>(10)?,
+            r.get::<_, i64>(11)? as u64,
+            r.get::<_, i64>(12)? as usize,
+            r.get::<_, String>(13)?,
+            r.get::<_, String>(14)?,
         ))
     })?;
 
     for row in rows {
-        let (id, path, sha256, title, cluster, layer, role, visibility, updated, mtime_ms, words, tags_str, body) =
-            row?;
+        let (
+            id,
+            path,
+            sha256,
+            title,
+            cluster,
+            layer,
+            role,
+            visibility,
+            validity,
+            aliases_str,
+            updated,
+            mtime_ms,
+            words,
+            tags_str,
+            body,
+        ) = row?;
         let full = root.join(&path);
         let raw = fs::read_to_string(&full).unwrap_or_else(|_| body.clone());
         let (fm, _) = parse_frontmatter(&raw);
@@ -384,6 +453,12 @@ pub fn load_snapshot(root: &Path) -> Result<BrainSnapshot, BrainError> {
         } else {
             fm.get_list("tags")
         };
+        let aliases: Vec<String> = aliases_str
+            .split('|')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let feedback_score = fb_map.get(&id).copied().unwrap_or(1.0);
 
         let node = Node {
             id: id.clone(),
@@ -394,6 +469,9 @@ pub fn load_snapshot(root: &Path) -> Result<BrainSnapshot, BrainError> {
             role,
             priority: fm.get_str("priority").map(|s| s.to_string()),
             visibility: visibility.clone(),
+            validity,
+            aliases,
+            feedback_score,
             updated: updated.clone(),
             mtime_ms,
             sha256: sha256.clone(),
@@ -887,6 +965,7 @@ pub fn update_task(
     expected_revision: i64,
     new_status: Option<&str>,
     new_owner: Option<&str>,
+    evidence_refs: Option<&[String]>,
 ) -> Result<TaskItem, BrainError> {
     let conn = open_db(root)?;
     let row: Result<(String, String, String, String, i64, String), rusqlite::Error> = conn.query_row(
@@ -914,6 +993,27 @@ pub fn update_task(
     }
 
     let next_status = new_status.unwrap_or(&cur_status).to_string();
+    if let Some(refs) = evidence_refs {
+        if next_status == "done" {
+            if refs.is_empty() {
+                return Err(BrainError::BadInput(
+                    "evidence_refs cannot be empty when strict verification is requested".into(),
+                ));
+            }
+            for r in refs {
+                let (ev_full, ev_clean) = safe_resolve_path(root, r)?;
+                if !ev_full.exists() {
+                    return Err(BrainError::NotFound(format!("evidence ref not found: {}", ev_clean)));
+                }
+                if ev_clean == path {
+                    return Err(BrainError::BadInput(
+                        "task file itself cannot serve as evidence ref".into(),
+                    ));
+                }
+            }
+        }
+    }
+
     let next_owner = new_owner.unwrap_or(&cur_owner).to_string();
     let next_rev = cur_rev + 1;
     let today = Utc::now().format("%Y-%m-%d").to_string();
@@ -937,6 +1037,154 @@ pub fn update_task(
         path,
         updated: today,
     })
+}
+
+pub fn submit_receipt(
+    root: &Path,
+    event_id: &str,
+    harness: &str,
+    session: &str,
+    summary: &str,
+    refs: &[String],
+) -> Result<(ReceiptItem, bool), BrainError> {
+    let eid = event_id.trim();
+    if eid.is_empty() {
+        return Err(BrainError::BadInput("event_id cannot be empty".into()));
+    }
+    let conn = open_db(root)?;
+    if let Ok(existing) = conn.query_row(
+        "SELECT event_id, harness, session, summary, refs, created_at FROM receipts WHERE event_id = ?1",
+        params![eid],
+        |r| {
+            let refs_json: String = r.get(4)?;
+            let parsed_refs: Vec<String> = serde_json::from_str(&refs_json).unwrap_or_default();
+            Ok(ReceiptItem {
+                event_id: r.get(0)?,
+                harness: r.get(1)?,
+                session: r.get(2)?,
+                summary: r.get(3)?,
+                refs: parsed_refs,
+                created_at: r.get(5)?,
+            })
+        },
+    ) {
+        return Ok((existing, false));
+    }
+
+    for r in refs {
+        let (full, clean) = safe_resolve_path(root, r)?;
+        if !full.exists() {
+            return Err(BrainError::NotFound(format!("receipt ref not found: {}", clean)));
+        }
+    }
+
+    let created_at = Utc::now().to_rfc3339();
+    let refs_json = serde_json::to_string(refs).unwrap_or_else(|_| "[]".into());
+    conn.execute(
+        "INSERT INTO receipts (event_id, harness, session, summary, refs, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![eid, harness, session, summary, refs_json, created_at],
+    )?;
+
+    Ok((
+        ReceiptItem {
+            event_id: eid.to_string(),
+            harness: harness.to_string(),
+            session: session.to_string(),
+            summary: summary.to_string(),
+            refs: refs.to_vec(),
+            created_at,
+        },
+        true,
+    ))
+}
+
+pub fn list_recap(root: &Path, days: i64) -> Result<Vec<ReceiptItem>, BrainError> {
+    let conn = open_db(root)?;
+    let cutoff = (Utc::now() - chrono::Duration::days(days.max(1))).to_rfc3339();
+    let mut stmt = conn.prepare(
+        "SELECT event_id, harness, session, summary, refs, created_at FROM receipts WHERE created_at >= ?1 ORDER BY created_at DESC",
+    )?;
+    let rows = stmt.query_map(params![cutoff], |r| {
+        let refs_json: String = r.get(4)?;
+        let parsed_refs: Vec<String> = serde_json::from_str(&refs_json).unwrap_or_default();
+        Ok(ReceiptItem {
+            event_id: r.get(0)?,
+            harness: r.get(1)?,
+            session: r.get(2)?,
+            summary: r.get(3)?,
+            refs: parsed_refs,
+            created_at: r.get(5)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+pub fn record_feedback(root: &Path, path_or_id: &str, rating: &str) -> Result<f64, BrainError> {
+    let norm = rating.trim().to_lowercase();
+    if !matches!(norm.as_str(), "ok" | "wrong" | "stale") {
+        return Err(BrainError::BadInput("rating must be 'ok', 'wrong', or 'stale'".into()));
+    }
+    let node_id = path_or_id.trim().trim_end_matches(".md").to_string();
+    let conn = open_db(root)?;
+    let now = Utc::now().to_rfc3339();
+    let (ok_inc, wrong_inc, stale_inc) = match norm.as_str() {
+        "ok" => (1, 0, 0),
+        "wrong" => (0, 1, 0),
+        _ => (0, 0, 1),
+    };
+    conn.execute(
+        "INSERT INTO feedback (node_id, ok_count, wrong_count, stale_count, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(node_id) DO UPDATE SET
+            ok_count = ok_count + excluded.ok_count,
+            wrong_count = wrong_count + excluded.wrong_count,
+            stale_count = stale_count + excluded.stale_count,
+            updated_at = excluded.updated_at",
+        params![node_id, ok_inc, wrong_inc, stale_inc, now],
+    )?;
+    let (ok_c, wr_c, st_c): (i64, i64, i64) = conn.query_row(
+        "SELECT ok_count, wrong_count, stale_count FROM feedback WHERE node_id = ?1",
+        params![node_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let score = (1.0 + 0.15 * ok_c as f64 - 0.35 * wr_c as f64 - 0.20 * st_c as f64).clamp(0.35, 1.5);
+    Ok((score * 100.0).round() / 100.0)
+}
+
+pub fn fts_candidates(root: &Path, terms: &[String], limit: usize) -> HashMap<String, f64> {
+    let mut out = HashMap::new();
+    if terms.is_empty() {
+        return out;
+    }
+    let Ok(conn) = open_db(root) else {
+        return out;
+    };
+    let fts_query = terms
+        .iter()
+        .map(|t| format!("\"{}\"", t.replace('"', "")))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT id, -bm25(files_fts, 3.0, 2.0, 2.5, 1.0) AS score
+         FROM files_fts
+         WHERE files_fts MATCH ?1
+         ORDER BY score DESC
+         LIMIT ?2",
+    ) else {
+        return out;
+    };
+    if let Ok(rows) = stmt.query_map(params![fts_query, limit as i64], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?))
+    }) {
+        for r in rows.flatten() {
+            out.insert(r.0, r.1.max(0.01));
+        }
+    }
+    out
 }
 
 pub fn list_tasks(root: &Path) -> Result<Vec<TaskItem>, BrainError> {

@@ -19,8 +19,10 @@
 | **Storage & Indexing** | Full-folder re-reads on every query | **Incremental SQLite + FTS5** (`SHA-256` change tracking) |
 | **Retrieval** | Naive substring grep | **Hybrid Okapi BM25 + 1-Hop `[[wikilink]]` Graph Expansion + Biological Freshness** |
 | **Context Protection** | Prompt bloat & cross-project bleed | **Token-Budgeted Context Compiler** (`maxTokens` cap + `[source: path#section, updated]` citations) |
-| **Privacy Isolation** | All files exposed equally | **`visibility: private` / `untrusted` exclusion** from FTS5, search & compiled briefs |
-| **Concurrency Safety** | Silent overwrites | **SHA-256 optimistic locking** (`edit`) + **revision-tracked tasks** (`task`) |
+| **Privacy & Rejection Isolation** | All files exposed equally | **`visibility: private` / `untrusted` & `validity: rejected` exclusion** from FTS5, search & context |
+| **Concurrency Safety** | Silent overwrites | **SHA-256 optimistic locking** (`edit` & Web UI) + **revision-tracked tasks** (`--evidence-ref`) |
+| **Session Continuity** | Unverified chat summaries | **Idempotent `receipt` & `recap`** + **`feedback`** retrieval tuning (`ok`/`wrong`/`stale`) |
+| **Live Sync** | Manual restart/refresh | **2s background incremental watcher** -> automatic SSE `brain-updated` to 3D Cortex |
 | **Decision Lifecycle** | Stale rules linger unnoticed | **`[ACTIVE]` / `[HYPOTHESIS]` / `[SUPERSEDED]` / `[REJECTED]`** tracking + **0–100 Anti-Rot `lint`** |
 | **Agent Integration** | Manual copy-paste | **Built-in Stdio MCP Server** (6 tools) with **Live SSE Synapse** pulses |
 | **Self-Updating** | Manual git pull | **`ohmybrain update`** (GitHub Releases + SHA-256 verification) |
@@ -70,8 +72,12 @@ ohmybrain --root <VAULT_PATH> <COMMAND>
 | `lint [--json]` | Anti-rot diagnostics (`0–100` score, broken links, stale states, orphans, contradictions) |
 | `capture <text> [--domain <slug>] [--title <t>]` | Write an immutable note to `raw/captures/` and append to `log.md` |
 | `edit <path> --old <str> --new <str> [--expected-sha256 <hash>]` | Unique-target edit with optional SHA-256 conflict detection |
-| `task create\|update\|list` | Create or update revision-tracked tasks (`--expected-revision`) |
-| `mcp [--viewer-port 4173]` | Run stdio JSON-RPC 2.0 MCP server |
+| `task create\|update\|list` | Create or update revision-tracked tasks (`--expected-revision`, `--evidence-ref`) |
+| `receipt --event-id <id> --summary <s>` | Submit an idempotent source-linked session receipt |
+| `recap [--days 7] [--json]` | Show source-linked session receipts |
+| `feedback <path> <ok\|wrong\|stale>` | Tune future search ranking for a note |
+| `setup` | Print ready-to-use MCP config JSON |
+| `mcp [--viewer-port 4173]` | Run stdio JSON-RPC 2.0 MCP server (9 tools) |
 | `serve [--port 4173] [--web-dir <path>]` | Start HTTP + SSE 3D Cortex server |
 | `update [--check]` | Check for or install the latest GitHub Release with SHA-256 verification |
 
@@ -92,13 +98,16 @@ Works with Antigravity, Claude Code, Cursor, Windsurf, Codex, and any stdio MCP 
 }
 ```
 
-### Exposed Tools (6)
-1. **`brain_search`** — Hybrid Okapi BM25 + 1-hop graph search (excludes `private`/`untrusted` notes)
+### Exposed Tools (9)
+1. **`brain_search`** — Hybrid Okapi BM25 + 1-hop graph search (`aliases` & `feedback` tuned; excludes `private`/`untrusted`/`rejected`)
 2. **`brain_context`** — Token-budgeted (`250–8000` tokens), domain-isolated, source-cited markdown brief
 3. **`brain_capture`** — Immutable raw capture into `raw/captures/` + `log.md` append
-4. **`brain_lint`** — 0–100 health score & anti-rot diagnostics
+4. **`brain_lint`** — 0–100 health score & anti-rot diagnostics (ignores code-block syntax examples)
 5. **`brain_edit`** — SHA-256 optimistic-lock note editing
-6. **`brain_task`** — Revision-tracked task creation and status updates
+6. **`brain_task`** — Revision-tracked task creation & status updates with `evidenceRefs` verification
+7. **`brain_receipt`** — Idempotent source-linked session receipt
+8. **`brain_recap`** — List source-linked session receipts over the last N days
+9. **`brain_feedback`** — Record retrieval feedback (`ok` | `wrong` | `stale`)
 
 Every MCP tool call fires a non-blocking `POST /api/synapse` pulse to the local 3D Cortex viewer (`127.0.0.1:4173`), lighting up the exact nodes accessed by the agent in real time.
 
