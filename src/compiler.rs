@@ -59,6 +59,42 @@ fn role_order(role: &str) -> u8 {
     }
 }
 
+fn filter_scoped_lines(text: &str, domain_id: Option<&str>) -> String {
+    let Some(dom) = domain_id else {
+        return text.to_string();
+    };
+    let norm_dom = normalize_text(dom);
+    let short_dom = norm_dom
+        .split('-')
+        .skip_while(|p| p.chars().all(|c| c.is_ascii_digit()))
+        .collect::<Vec<_>>()
+        .join("-");
+
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let lower = normalize_text(line);
+        let tag_pos = lower.find("[kapsam:").or_else(|| lower.find("[scope:"));
+        if let Some(pos) = tag_pos {
+            if let Some(end) = lower[pos..].find(']') {
+                let inner = &lower[pos..pos + end];
+                let val = inner.split(':').nth(1).unwrap_or("").trim();
+                let matches = val.split(',').any(|part| {
+                    let p = part.trim();
+                    p == "genel"
+                        || p == "global"
+                        || p == norm_dom
+                        || (!short_dom.is_empty() && (p == short_dom || norm_dom.contains(p)))
+                });
+                if !matches {
+                    continue;
+                }
+            }
+        }
+        out.push(line);
+    }
+    out.join("\n")
+}
+
 pub fn compile_context(
     snapshot: &BrainSnapshot,
     domain: Option<&str>,
@@ -130,7 +166,11 @@ pub fn compile_context(
         let boost = search_boost.get(&node.id).copied().unwrap_or(0.0);
 
         for sec in &doc.sections {
-            let norm_sec = normalize_text(&format!("{} {}", sec.heading, sec.text));
+            let scoped_text = filter_scoped_lines(&sec.text, domain_id.as_deref());
+            if scoped_text.trim().is_empty() {
+                continue;
+            }
+            let norm_sec = normalize_text(&format!("{} {}", sec.heading, scoped_text));
             let term_hits = query_terms
                 .iter()
                 .filter(|t| norm_sec.contains(t.as_str()))
@@ -147,7 +187,7 @@ pub fn compile_context(
                 + term_hits * 0.8)
                 * node.feedback_score;
 
-            let rendered = format_block(&node.path, &sec.heading, &node.updated, &sec.text);
+            let rendered = format_block(&node.path, &sec.heading, &node.updated, &scoped_text);
             let tokens = estimate_tokens(&rendered);
 
             candidates.push(Candidate {
@@ -157,7 +197,7 @@ pub fn compile_context(
                 role: node.role.clone(),
                 updated: node.updated.clone(),
                 freshness_pct: node.freshness_pct,
-                text: sec.text.clone(),
+                text: scoped_text,
                 score,
                 rendered,
                 tokens,

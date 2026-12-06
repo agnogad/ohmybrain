@@ -1,3 +1,4 @@
+use crate::db::fts_candidates;
 use crate::model::{BrainSnapshot, Node, SearchHit, SearchResult};
 use crate::parser::{normalize_text, tokenize};
 use std::collections::{HashMap, HashSet};
@@ -112,7 +113,11 @@ pub fn hybrid_search(
         };
     }
 
-    // Precompute term frequencies per node
+    // Fast path: pull top BM25 candidates from SQLite FTS5 index first (O(log N))
+    let fts_map = fts_candidates(&snapshot.root, &terms, (limit * 4).max(32));
+    let use_fts_subset = !fts_map.is_empty() && eligible.len() > 64;
+
+    // Precompute term frequencies only on FTS candidates (or all nodes for small vaults)
     struct DocTokens {
         tf: HashMap<String, f64>,
         len: f64,
@@ -122,7 +127,17 @@ pub fn hybrid_search(
     let mut df_map: HashMap<String, usize> = HashMap::new();
     let mut total_len = 0.0f64;
 
-    for node in &eligible {
+    let scoring_pool: Vec<&Node> = if use_fts_subset {
+        eligible
+            .iter()
+            .copied()
+            .filter(|n| fts_map.contains_key(&n.id))
+            .collect()
+    } else {
+        eligible.clone()
+    };
+
+    for node in &scoring_pool {
         let doc = snapshot.docs.get(&node.id);
         let body = doc.map(|d| d.body.as_str()).unwrap_or("");
         let mut tf: HashMap<String, f64> = HashMap::new();
@@ -158,7 +173,7 @@ pub fn hybrid_search(
         doc_tokens.insert(node.id.clone(), DocTokens { tf, len });
     }
 
-    let n_docs = eligible.len() as f64;
+    let n_docs = scoring_pool.len().max(1) as f64;
     let avg_dl = (total_len / n_docs).max(1.0);
     let k1 = 1.5;
     let b = 0.75;
@@ -166,9 +181,9 @@ pub fn hybrid_search(
     let mut bm25_scores: HashMap<String, f64> = HashMap::new();
     let mut matched_terms_map: HashMap<String, Vec<String>> = HashMap::new();
 
-    for node in &eligible {
+    for node in &scoring_pool {
         let dt = &doc_tokens[&node.id];
-        let mut score = 0.0;
+        let mut score = fts_map.get(&node.id).copied().unwrap_or(0.0) * 0.25;
         let mut matched = Vec::new();
 
         for term in &terms {

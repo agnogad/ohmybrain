@@ -696,6 +696,7 @@ pub fn load_snapshot(root: &Path) -> Result<BrainSnapshot, BrainError> {
     };
 
     Ok(BrainSnapshot {
+        root: root.to_path_buf(),
         config,
         nodes,
         docs,

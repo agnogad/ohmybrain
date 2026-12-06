@@ -164,6 +164,7 @@ pub struct BrainStats {
 
 #[derive(Debug, Clone)]
 pub struct BrainSnapshot {
+    pub root: std::path::PathBuf,
     pub config: BrainConfig,
     pub nodes: Vec<Node>,
     pub docs: HashMap<String, DocContent>,

@@ -94,6 +94,9 @@ ohmybrain --root <VAULT_PATH> <COMMAND>
 | `recap [--days 7] [--json]` | Show source-linked session receipts |
 | `feedback <path> <ok\|wrong\|stale>` | Tune future search ranking for a note |
 | `setup [--lang en\|tr]` | Auto-create vault if missing, install [`SKILL.md`](./skills/ohmybrain/SKILL.md) & register MCP across clients |
+| `compact [--max-chars 4000]` | Archive older `handoff.md` / `log.md` entries verbatim into `archive/YYYY-MM.md` (`visibility: private`) |
+| `audit [--json]` | Detect near-duplicate notes, staleness, rejected entries & broken links |
+| `doctor [--json]` | Check SQLite/FTS5 index, installed skills, MCP clients & 7d receipts |
 | `mcp [--viewer-port 4173]` | Run stdio JSON-RPC 2.0 MCP server (9 tools) |
 | `serve [--port 4173] [--web-dir <path>]` | Start HTTP + SSE 3D Cortex server |
 | `update [--check]` | Check for or install the latest GitHub Release with SHA-256 verification |

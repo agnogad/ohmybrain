@@ -4,6 +4,7 @@ mod init;
 mod lint;
 mod mcp;
 mod model;
+mod ops;
 mod parser;
 mod search;
 mod server;
@@ -132,6 +133,21 @@ enum Commands {
     Setup {
         #[arg(long, default_value = "en")]
         lang: String,
+    },
+    /// Archive older handoff/log entries verbatim into private monthly archives
+    Compact {
+        #[arg(long, default_value_t = 4000)]
+        max_chars: usize,
+    },
+    /// Detect near-duplicate notes, staleness, and rejected entries
+    Audit {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check database, FTS5 index, skills, and registered MCP clients
+    Doctor {
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -407,6 +423,80 @@ async fn main() {
                 process::exit(1);
             }
         }
+        Commands::Compact { max_chars } => match ops::compact_vault(&root, max_chars) {
+            Ok(res) => {
+                if res.compacted.is_empty() {
+                    println!("Nothing to compact (all files within {} chars).", max_chars);
+                } else {
+                    println!(
+                        "Compacted [{}] -> {}",
+                        res.compacted.join(", "),
+                        res.archive_path.unwrap_or_default()
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                process::exit(1);
+            }
+        },
+        Commands::Audit { json } => match db::load_snapshot(&root) {
+            Ok(snap) => {
+                let rep = ops::audit_vault(&snap);
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                } else {
+                    println!(
+                        "Audit: {}/100 ({}) · Broken links: {} · Stale: {} · Near-duplicates: {}",
+                        rep.health_score,
+                        rep.grade,
+                        rep.broken_links_count,
+                        rep.stale_nodes.len(),
+                        rep.near_duplicates.len()
+                    );
+                    for d in rep.near_duplicates {
+                        println!("  [DUP {:.0}%] {} <-> {}", d.similarity * 100.0, d.a, d.b);
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                process::exit(1);
+            }
+        },
+        Commands::Doctor { json } => match db::load_snapshot(&root) {
+            Ok(snap) => match ops::doctor_report(&root, &snap) {
+                Ok(doc) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&doc).unwrap());
+                    } else {
+                        println!(
+                            "ohmybrain v{} · Vault: {}\n  Health: {}/100 ({}) · Indexed: {} files ({} in FTS5) · Tasks: {} · Receipts (7d): {}\n  Skills ({}): {}\n  MCP Clients ({}): {}",
+                            doc.version,
+                            doc.vault,
+                            doc.health_score,
+                            doc.grade,
+                            doc.indexed_files,
+                            doc.fts_entries,
+                            doc.tasks,
+                            doc.recent_receipts_7d,
+                            doc.installed_skills.len(),
+                            doc.installed_skills.join(", "),
+                            doc.registered_mcp_clients.len(),
+                            doc.registered_mcp_clients.join(", ")
+                        );
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Error: {}", e);
+                    process::exit(1);
+                }
+            },
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                process::exit(1);
+            }
+        },
     }
 }
 
@@ -574,6 +664,46 @@ mod tests {
 
         let fts = db::fts_candidates(&dir, &["rust".into()], 10);
         assert!(!fts.is_empty(), "SQLite FTS5 should return matching candidates");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_scope_filtering_in_compiler() {
+        let dir = temp_vault("scope_filter");
+        let principles = "---\ntitle: \"Rules\"\nupdated: 2026-12-07\nrole: principles\n---\n\n- [kapsam: 01-main] Keep main rule active.\n- [kapsam: otherproj] Secret otherproj rule xyz987.\n";
+        fs::write(dir.join("core/principles.md"), principles).unwrap();
+
+        let snap = db::load_snapshot(&dir).unwrap();
+        let ctx = compiler::compile_context(&snap, Some("01-main"), None, 1400, true, false);
+        assert!(ctx.markdown.contains("Keep main rule active."));
+        assert!(!ctx.markdown.contains("xyz987"), "other domain scoped rule leaked");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_compact_and_audit() {
+        let dir = temp_vault("compact_audit");
+        let mut big_log = String::from("# Brain Log\n\n");
+        for i in 0..60 {
+            big_log.push_str(&format!("- **2026-12-07** · entry {} with enough text to exceed limit\n", i));
+        }
+        fs::write(dir.join("log.md"), big_log).unwrap();
+
+        let comp = ops::compact_vault(&dir, 900).unwrap();
+        assert!(comp.compacted.contains(&"log.md".to_string()));
+        assert!(comp.archive_path.is_some());
+        let arch_full = dir.join(comp.archive_path.unwrap());
+        assert!(arch_full.exists());
+        let arch_txt = fs::read_to_string(&arch_full).unwrap();
+        assert!(arch_txt.contains("visibility: private"));
+        assert!(arch_txt.contains("entry 0"));
+
+        let dup_body = "---\ntitle: \"Alpha Architecture\"\nupdated: 2026-12-07\n---\n\nRust SQLite FTS5 hybrid search with one hop wikilink graph expansion and token budgeted context compiler.\n";
+        fs::write(dir.join("domains/01-main/DUP1.md"), dup_body).unwrap();
+        fs::write(dir.join("domains/01-main/DUP2.md"), dup_body).unwrap();
+        let snap = db::load_snapshot(&dir).unwrap();
+        let audit = ops::audit_vault(&snap);
+        assert!(!audit.near_duplicates.is_empty(), "audit should detect identical/near-duplicate notes");
         let _ = fs::remove_dir_all(dir);
     }
 }
