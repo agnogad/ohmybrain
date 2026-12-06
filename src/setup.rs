@@ -78,6 +78,75 @@ fn merge_codex_toml(cfg_path: &Path, exe: &str, vault_str: &str) -> Result<bool,
     Ok(true)
 }
 
+fn upsert_global_rule(path: &Path, vault_str: &str) -> Result<bool, String> {
+    let start_mark = "<!-- ohmybrain:start -->";
+    let end_mark = "<!-- ohmybrain:end -->";
+    let block = format!(
+        "{}\n## OhMyBrain (Proactive Memory)\nAlways use `ohmybrain` MCP (`brain_context`, `brain_search`, `brain_capture`, `brain_edit`, `brain_receipt`) proactively without waiting to be asked (vault: `{}`).\n- On session start or any personal/project question (e.g. user's name, preferences, active projects), call `brain_context` or `brain_search` BEFORE answering.\n- Whenever the user states a name, preference, fact, or decision, save it immediately with `brain_capture` or `brain_edit` without asking.\n- Never re-propose `[REJECTED]` decisions or expose `visibility: private` notes.\n{}\n",
+        start_mark, vault_str, end_mark
+    );
+
+    let existing = if path.exists() {
+        fs::read_to_string(path).map_err(|e| e.to_string())?
+    } else {
+        String::new()
+    };
+
+    let updated = if let (Some(s), Some(e)) = (existing.find(start_mark), existing.find(end_mark)) {
+        let mut out = String::new();
+        out.push_str(&existing[..s]);
+        out.push_str(&block);
+        let after = &existing[e + end_mark.len()..];
+        out.push_str(after.trim_start_matches('\n'));
+        out
+    } else if existing.trim().is_empty() {
+        block
+    } else {
+        format!("{}\n\n{}", existing.trim_end(), block)
+    };
+
+    fs::write(path, updated).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+fn merge_session_start_hook(cfg_path: &Path, exe: &str, vault_str: &str) -> Result<bool, String> {
+    if !cfg_path.exists() {
+        return Ok(false);
+    }
+    let raw = fs::read_to_string(cfg_path).map_err(|e| e.to_string())?;
+    if raw.contains("hook session-start") {
+        return Ok(false);
+    }
+    let mut root_val: Value = if raw.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(&raw).map_err(|e| e.to_string())?
+    };
+    let Some(obj) = root_val.as_object_mut() else {
+        return Ok(false);
+    };
+    let hooks = obj.entry("hooks").or_insert_with(|| json!({}));
+    let Some(hooks_obj) = hooks.as_object_mut() else {
+        return Ok(false);
+    };
+    let ss = hooks_obj.entry("SessionStart").or_insert_with(|| json!([]));
+    let Some(ss_arr) = ss.as_array_mut() else {
+        return Ok(false);
+    };
+    let cmd = format!("\"{}\" --root \"{}\" hook session-start", exe, vault_str);
+    ss_arr.push(json!({
+        "hooks": [{
+            "name": "ohmybrain-session-start",
+            "type": "command",
+            "command": cmd,
+            "timeout": 5000
+        }]
+    }));
+    let pretty = serde_json::to_string_pretty(&root_val).map_err(|e| e.to_string())?;
+    fs::write(cfg_path, format!("{}\n", pretty)).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
 pub fn run_setup(vault_root: &Path, lang: &str) -> Result<(), String> {
     if !vault_root.exists() {
         fs::create_dir_all(vault_root).map_err(|e| e.to_string())?;
@@ -167,6 +236,26 @@ pub fn run_setup(vault_root: &Path, lang: &str) -> Result<(), String> {
         {
             if out.status.success() {
                 println!("[OK] MCP registered -> Antigravity CLI (agy mcp)");
+            }
+        }
+
+        // 5. Install proactive global rules (GEMINI.md, CLAUDE.md, CODEX AGENTS.md)
+        for rule_rel in [".gemini/GEMINI.md", ".claude/CLAUDE.md", ".codex/AGENTS.md"] {
+            let rp = home.join(rule_rel);
+            if rp.parent().map(|p| p.exists()).unwrap_or(false) {
+                match upsert_global_rule(&rp, &vault_str) {
+                    Ok(true) => println!("[OK] Proactive rule -> {}", rp.display()),
+                    Ok(false) => {}
+                    Err(e) => eprintln!("[WARN] Rule {}: {}", rp.display(), e),
+                }
+            }
+        }
+
+        // 6. Register SessionStart hook in Gemini / Claude settings if present
+        for hook_rel in [".gemini/settings.json", ".claude/settings.json"] {
+            let hp = home.join(hook_rel);
+            if let Ok(true) = merge_session_start_hook(&hp, &exe, &vault_str) {
+                println!("[OK] SessionStart hook -> {}", hp.display());
             }
         }
     }

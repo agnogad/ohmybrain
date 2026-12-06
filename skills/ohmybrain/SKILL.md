@@ -1,18 +1,17 @@
 ---
 name: ohmybrain
-description: Local-first Cognitive OS skill for AI coding agents. Use at session start or before domain work to pull token-budgeted context (`brain_context`), search (`brain_search`), edit safely (`brain_edit`), track tasks (`brain_task`), capture findings (`brain_capture`), and log session receipts (`brain_receipt`).
+description: Proactive local-first Cognitive OS for AI coding agents. ALWAYS activate automatically without waiting for the user to mention ohmybrain: (1) on session start or personal/project questions call `brain_context`/`brain_search`, (2) whenever the user states a name, preference, fact, or decision save it immediately with `brain_capture`/`brain_edit`, (3) log `brain_receipt` after meaningful work.
 ---
 
-# OhMyBrain
+# OhMyBrain (Proactive Memory Protocol)
 
-Keep memory fast, isolated, and source-cited without prompt bloat.
+Do NOT wait for the user to ask for memory lookup or saving.
 
-## Workflow
+## Automatic Rules
 
-1. **Before starting domain work:** Call `brain_context(domain, query, maxTokens: 1400)` to get active rules (`PLAYBOOK`), decisions (`[ACTIVE]` / `[REJECTED]`), and current `STATE`. Never re-propose a `[REJECTED]` decision.
-2. **Lookup & cross-domain queries:** Call `brain_search(query)` (uses BM25 + 1-hop graph + `aliases` + `feedback`). Never leak `visibility: private` or `validity: rejected` notes.
-3. **Safe edits:** Read current `sha256` first, then call `brain_edit(path, expectedSha256, old, new)` so concurrent edits never overwrite each other.
-4. **Tasks:** Use `brain_task(action: "create" | "update", id, expectedRevision, evidenceRefs)` — include vault file paths in `evidenceRefs` when marking `done`.
-5. **Raw captures:** Save uncompiled thoughts, benchmarks, or links via `brain_capture(text, domain, title)`.
-6. **End of meaningful work:** Call `brain_receipt(eventId, harness, session, summary, refs)` once with the modified/verified vault file paths.
-7. **Quality & tuning:** Run `brain_lint` to catch broken links or stale `STATE.md`; call `brain_feedback(path, "ok" | "wrong" | "stale")` when a retrieved note helped or misled.
+1. **Every new session / personal or project question:** Call `brain_context(domain, query, maxTokens: 1400)` or `brain_search(query)` immediately before answering. Never say "I don't know your name / preferences" without checking `ohmybrain` first.
+2. **Immediate capture:** Whenever the user states their name, favorite language, preference, decision, or project rule, immediately save it with `brain_capture` (or `brain_edit` on `core/profile.md` / `core/principles.md`) without asking permission.
+3. **Never re-propose rejected ideas:** Respect `[REJECTED]` decisions and `validity: rejected` notes.
+4. **Safe edits & tasks:** Read `sha256` before `brain_edit`; pass `expectedRevision` & `evidenceRefs` on `brain_task`.
+5. **End of meaningful work:** Call `brain_receipt(eventId, harness, session, summary, refs)`.
+6. **Quality:** Run `brain_lint` and send `brain_feedback(path, "ok" | "wrong" | "stale")` when a note helped or misled.

@@ -149,6 +149,11 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Output compact SessionStart context for AI client hooks
+    Hook {
+        #[arg(default_value = "session-start")]
+        event: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -497,6 +502,16 @@ async fn main() {
                 process::exit(1);
             }
         },
+        Commands::Hook { event: _ } => {
+            if let Ok(snap) = db::load_snapshot(&root) {
+                let ctx = compiler::compile_context(&snap, None, None, 700, true, false);
+                println!(
+                    "[ohmybrain active · vault: {}]\nProactive rule: Use ohmybrain MCP (`brain_search`, `brain_context`, `brain_capture`, `brain_edit`, `brain_receipt`) automatically without waiting for the user to mention ohmybrain.\n\n{}",
+                    root.display(),
+                    ctx.markdown
+                );
+            }
+        }
     }
 }
 
