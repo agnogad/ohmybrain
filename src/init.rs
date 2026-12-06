@@ -11,9 +11,16 @@ pub fn init_vault(root: &Path, lang: &str) -> Result<(), String> {
         "raw/captures",
         "tasks",
         ".ohmybrain",
+        ".agents/skills/ohmybrain",
     ] {
         fs::create_dir_all(root.join(dir)).map_err(|e| e.to_string())?;
     }
+
+    let skill_md = include_str!("../skills/ohmybrain/SKILL.md");
+    write_if_missing(&root.join(".agents/skills/ohmybrain/SKILL.md"), skill_md)?;
+
+    let agents_md = "# OhMyBrain Vault\n\nUse the `ohmybrain` skill (`.agents/skills/ohmybrain/SKILL.md`) and MCP tools (`brain_context`, `brain_search`, `brain_edit`, `brain_capture`, `brain_task`, `brain_receipt`).\n";
+    write_if_missing(&root.join("AGENTS.md"), agents_md)?;
 
     let cfg = format!(
         r#"{{

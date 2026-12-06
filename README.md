@@ -76,7 +76,7 @@ ohmybrain --root <VAULT_PATH> <COMMAND>
 | `receipt --event-id <id> --summary <s>` | Submit an idempotent source-linked session receipt |
 | `recap [--days 7] [--json]` | Show source-linked session receipts |
 | `feedback <path> <ok\|wrong\|stale>` | Tune future search ranking for a note |
-| `setup` | Print ready-to-use MCP config JSON |
+| `setup [--install-skill]` | Print ready-to-use MCP config JSON and install [`SKILL.md`](./skills/ohmybrain/SKILL.md) |
 | `mcp [--viewer-port 4173]` | Run stdio JSON-RPC 2.0 MCP server (9 tools) |
 | `serve [--port 4173] [--web-dir <path>]` | Start HTTP + SSE 3D Cortex server |
 | `update [--check]` | Check for or install the latest GitHub Release with SHA-256 verification |

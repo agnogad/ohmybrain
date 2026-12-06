@@ -127,8 +127,11 @@ enum Commands {
         path: String,
         rating: String,
     },
-    /// Print ready-to-use MCP client configuration snippet
-    Setup,
+    /// Print ready-to-use MCP client configuration and optionally install SKILL.md
+    Setup {
+        #[arg(long)]
+        install_skill: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -420,7 +423,31 @@ async fn main() {
                 process::exit(1);
             }
         },
-        Commands::Setup => {
+        Commands::Setup { install_skill } => {
+            if install_skill {
+                let skill_md = include_str!("../skills/ohmybrain/SKILL.md");
+                let vault_skill = root.join(".agents/skills/ohmybrain/SKILL.md");
+                if let Some(parent) = vault_skill.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Err(e) = std::fs::write(&vault_skill, skill_md) {
+                    eprintln!("Failed to write {}: {}", vault_skill.display(), e);
+                    process::exit(1);
+                }
+                println!("Installed skill -> {}", vault_skill.display());
+                if let Ok(home) = std::env::var("HOME") {
+                    for base in [".agents/skills/ohmybrain", ".gemini/skills/ohmybrain"] {
+                        let global_dir = PathBuf::from(&home).join(base);
+                        if global_dir.parent().map(|p| p.exists()).unwrap_or(false) {
+                            let _ = std::fs::create_dir_all(&global_dir);
+                            let dest = global_dir.join("SKILL.md");
+                            if std::fs::write(&dest, skill_md).is_ok() {
+                                println!("Installed global skill -> {}", dest.display());
+                            }
+                        }
+                    }
+                }
+            }
             let exe = std::env::current_exe()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|_| "ohmybrain".into());
@@ -432,7 +459,7 @@ async fn main() {
                     }
                 }
             });
-            println!("Add this to Claude Code / Cursor / Antigravity / Codex MCP config:\n");
+            println!("\nAdd this to Claude Code / Cursor / Antigravity / Codex MCP config:\n");
             println!("{}", serde_json::to_string_pretty(&cfg).unwrap());
         }
     }
