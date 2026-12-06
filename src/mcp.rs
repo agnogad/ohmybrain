@@ -4,6 +4,7 @@ use crate::db::{
     submit_receipt, update_task,
 };
 use crate::lint::lint_brain;
+use crate::ops::{audit_vault, compact_vault};
 use crate::search::hybrid_search;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
@@ -148,6 +149,24 @@ fn tool_definitions() -> Value {
                     "rating": { "type": "string", "enum": ["ok", "wrong", "stale"] }
                 },
                 "required": ["path", "rating"]
+            }
+        },
+        {
+            "name": "brain_audit",
+            "description": "Audit the vault for near-duplicate notes, staleness, rejected entries, and broken links.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "brain_compact",
+            "description": "Archive older handoff/log entries verbatim into private monthly archive files without data loss.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "maxChars": { "type": "number", "description": "Character threshold (default 4000)." }
+                }
             }
         }
     ])
@@ -312,6 +331,16 @@ fn handle_tool_call(root: &Path, viewer_port: u16, name: &str, args: &Value) -> 
             let rating = args.get("rating").and_then(|v| v.as_str()).unwrap_or("ok");
             let score = record_feedback(root, path, rating).map_err(|e| e.to_string())?;
             Ok(json!({ "ok": true, "path": path, "rating": rating, "feedbackScore": score }).to_string())
+        }
+        "brain_audit" => {
+            let snap = load_snapshot(root).map_err(|e| e.to_string())?;
+            let rep = audit_vault(&snap);
+            Ok(serde_json::to_string_pretty(&rep).unwrap_or_default())
+        }
+        "brain_compact" => {
+            let max_chars = args.get("maxChars").and_then(|v| v.as_u64()).unwrap_or(4000) as usize;
+            let res = compact_vault(root, max_chars).map_err(|e| e.to_string())?;
+            Ok(serde_json::to_string_pretty(&res).unwrap_or_default())
         }
         _ => Err(format!("Unknown tool: {}", name)),
     }

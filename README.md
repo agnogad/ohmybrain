@@ -118,9 +118,9 @@ Works with Antigravity, Claude Code, Cursor, Windsurf, Codex, and any stdio MCP 
 }
 ```
 
-### Exposed Tools (9)
+### Exposed Tools (11)
 1. **`brain_search`** — Hybrid Okapi BM25 + 1-hop graph search (`aliases` & `feedback` tuned; excludes `private`/`untrusted`/`rejected`)
-2. **`brain_context`** — Token-budgeted (`250–8000` tokens), domain-isolated, source-cited markdown brief
+2. **`brain_context`** — Token-budgeted (`250–8000` tokens), domain-isolated, source-cited markdown brief (`[kapsam:]` / `[scope:]` filtered)
 3. **`brain_capture`** — Immutable raw capture into `raw/captures/` + `log.md` append
 4. **`brain_lint`** — 0–100 health score & anti-rot diagnostics (ignores code-block syntax examples)
 5. **`brain_edit`** — SHA-256 optimistic-lock note editing
@@ -128,6 +128,8 @@ Works with Antigravity, Claude Code, Cursor, Windsurf, Codex, and any stdio MCP 
 7. **`brain_receipt`** — Idempotent source-linked session receipt
 8. **`brain_recap`** — List source-linked session receipts over the last N days
 9. **`brain_feedback`** — Record retrieval feedback (`ok` | `wrong` | `stale`)
+10. **`brain_audit`** — Detect near-duplicate notes, staleness, rejected entries & broken links
+11. **`brain_compact`** — Archive older `handoff.md` / `log.md` entries verbatim into private monthly archives
 
 Every MCP tool call fires a non-blocking `POST /api/synapse` pulse to the local 3D Cortex viewer (`127.0.0.1:4173`), lighting up the exact nodes accessed by the agent in real time.
 

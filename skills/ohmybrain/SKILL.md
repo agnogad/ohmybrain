@@ -10,7 +10,7 @@ Do NOT wait for the user to ask for memory lookup or saving.
 ## Automatic Rules
 
 1. **Every new session / personal or project question:** Call `brain_context(domain, query, maxTokens: 1400)` or `brain_search(query)` immediately before answering. Never say "I don't know your name / preferences" without checking `ohmybrain` first.
-2. **Immediate capture:** Whenever the user states their name, favorite language, preference, decision, or project rule, immediately save it with `brain_capture` (or `brain_edit` on `core/profile.md` / `core/principles.md`) without asking permission.
+2. **Immediate capture:** Whenever the user states their name, favorite language, or permanent preference, immediately update `core/profile.md` via `brain_edit` (read `sha256` first). For project notes, benchmarks, or links, use `brain_capture`. Never ask permission first.
 3. **Never re-propose rejected ideas:** Respect `[REJECTED]` decisions and `validity: rejected` notes.
 4. **Safe edits & tasks:** Read `sha256` before `brain_edit`; pass `expectedRevision` & `evidenceRefs` on `brain_task`.
 5. **End of meaningful work:** Call `brain_receipt(eventId, harness, session, summary, refs)`.

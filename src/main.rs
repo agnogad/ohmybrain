@@ -504,10 +504,13 @@ async fn main() {
         },
         Commands::Hook { event: _ } => {
             if let Ok(snap) = db::load_snapshot(&root) {
-                let ctx = compiler::compile_context(&snap, None, None, 700, true, false);
+                let profile_body = std::fs::read_to_string(root.join("core/profile.md"))
+                    .unwrap_or_default();
+                let ctx = compiler::compile_context(&snap, None, None, 650, true, false);
                 println!(
-                    "[ohmybrain active · vault: {}]\nProactive rule: Use ohmybrain MCP (`brain_search`, `brain_context`, `brain_capture`, `brain_edit`, `brain_receipt`) automatically without waiting for the user to mention ohmybrain.\n\n{}",
+                    "[ohmybrain active · vault: {}]\nProactive rule: Use ohmybrain MCP (`brain_search`, `brain_context`, `brain_capture`, `brain_edit`, `brain_receipt`) automatically without waiting for the user.\n\n## Core Profile\n{}\n\n{}",
                     root.display(),
+                    profile_body.trim(),
                     ctx.markdown
                 );
             }

@@ -594,6 +594,23 @@ async function saveCurrentDoc() {
   }
 }
 
+async function sendFeedback(rating) {
+  if (!currentDoc) return;
+  const res = await fetch('/api/feedback', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: currentDoc.path, rating }),
+  });
+  if (res.ok) {
+    const d = await res.json();
+    showToast(`Feedback (${rating}) · ${d.feedbackScore}x`);
+  }
+}
+
+document.getElementById('btn-fb-ok')?.addEventListener('click', () => sendFeedback('ok'));
+document.getElementById('btn-fb-stale')?.addEventListener('click', () => sendFeedback('stale'));
+document.getElementById('btn-fb-wrong')?.addEventListener('click', () => sendFeedback('wrong'));
+
 function closeReader() {
   if (isEditing) setEditMode(false);
   currentDoc = null;

@@ -82,7 +82,7 @@ fn upsert_global_rule(path: &Path, vault_str: &str) -> Result<bool, String> {
     let start_mark = "<!-- ohmybrain:start -->";
     let end_mark = "<!-- ohmybrain:end -->";
     let block = format!(
-        "{}\n## OhMyBrain (Proactive Memory)\nAlways use `ohmybrain` MCP (`brain_context`, `brain_search`, `brain_capture`, `brain_edit`, `brain_receipt`) proactively without waiting to be asked (vault: `{}`).\n- On session start or any personal/project question (e.g. user's name, preferences, active projects), call `brain_context` or `brain_search` BEFORE answering.\n- Whenever the user states a name, preference, fact, or decision, save it immediately with `brain_capture` or `brain_edit` without asking.\n- Never re-propose `[REJECTED]` decisions or expose `visibility: private` notes.\n{}\n",
+        "{}\n## OhMyBrain (Proactive Memory)\nAlways use `ohmybrain` MCP (`brain_context`, `brain_search`, `brain_capture`, `brain_edit`, `brain_receipt`) proactively without waiting to be asked (vault: `{}`).\n- On session start or any personal/project question (e.g. user's name, preferences, active projects), call `brain_context` or `brain_search` BEFORE answering.\n- Whenever the user states a name, favorite language, or permanent preference, immediately update `core/profile.md` with `brain_edit`; for general facts/decisions use `brain_capture` or `brain_edit` without asking.\n- Never re-propose `[REJECTED]` decisions or expose `visibility: private` notes.\n{}\n",
         start_mark, vault_str, end_mark
     );
 
