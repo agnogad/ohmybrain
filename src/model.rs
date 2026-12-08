@@ -25,6 +25,8 @@ pub struct NodeDecisions {
     pub superseded: usize,
     pub rejected: usize,
     pub hypothesis: usize,
+    #[serde(default)]
+    pub dead_end: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +104,8 @@ pub struct DecisionStats {
     pub hypothesis: usize,
     pub superseded: usize,
     pub rejected: usize,
+    #[serde(default)]
+    pub dead_end: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

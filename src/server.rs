@@ -1,4 +1,4 @@
-use crate::compiler::compile_context;
+use crate::compiler::{compile_context, compile_context_index, read_section};
 use crate::db::{
     capture_memory, create_domain, list_recap, list_tasks, load_snapshot, record_feedback,
     safe_resolve_path, submit_receipt, sync_vault, BrainError,
@@ -176,6 +176,7 @@ struct ContextParams {
     q: Option<String>,
     max_tokens: Option<usize>,
     include_raw: Option<String>,
+    mode: Option<String>,
     fire: Option<String>,
 }
 
@@ -187,14 +188,26 @@ async fn api_context(
         Ok(snap) => {
             let include_raw = params.include_raw.as_deref() == Some("1");
             let max_tokens = params.max_tokens.unwrap_or(1400);
-            let compiled = compile_context(
-                &snap,
-                params.domain.as_deref(),
-                params.q.as_deref(),
-                max_tokens,
-                true,
-                include_raw,
-            );
+            let mode = params.mode.as_deref().unwrap_or("brief");
+            let compiled = if mode == "index" {
+                compile_context_index(
+                    &snap,
+                    params.domain.as_deref(),
+                    params.q.as_deref(),
+                    max_tokens,
+                    true,
+                    include_raw,
+                )
+            } else {
+                compile_context(
+                    &snap,
+                    params.domain.as_deref(),
+                    params.q.as_deref(),
+                    max_tokens,
+                    true,
+                    include_raw,
+                )
+            };
             if params.fire.as_deref() != Some("0") && !compiled.included_nodes.is_empty() {
                 state.record_and_broadcast(SynapseEvent {
                     id: String::new(),
@@ -206,7 +219,8 @@ async fn api_context(
                     tokens: Some(compiled.used_tokens),
                     node_ids: compiled.included_nodes.iter().take(8).cloned().collect(),
                     summary: format!(
-                        "compile [{}] · {}/{} tok · {} nodes",
+                        "compile ({}) [{}] · {}/{} tok · {} nodes",
+                        mode,
                         compiled.domain,
                         compiled.used_tokens,
                         compiled.max_tokens,
@@ -216,6 +230,28 @@ async fn api_context(
             }
             (StatusCode::OK, Json(json!(compiled)))
         }
+        Err(e) => err_resp(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct SectionParams {
+    path: String,
+    heading: Option<String>,
+}
+
+async fn api_section(
+    State(state): State<AppState>,
+    Query(params): Query<SectionParams>,
+) -> impl IntoResponse {
+    match load_snapshot(&state.root) {
+        Ok(snap) => match read_section(&snap, &params.path, params.heading.as_deref()) {
+            Ok(markdown) => (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "path": params.path, "markdown": markdown })),
+            ),
+            Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
+        },
         Err(e) => err_resp(e),
     }
 }
@@ -630,6 +666,7 @@ pub async fn serve(root: PathBuf, web_dir: Option<PathBuf>, port: u16) -> Result
         .route("/api/graph", get(api_graph))
         .route("/api/search", get(api_search))
         .route("/api/context", get(api_context))
+        .route("/api/section", get(api_section))
         .route("/api/lint", get(api_lint))
         .route("/api/synapse", post(api_synapse))
         .route("/api/file", get(api_file_get).put(api_file_put))

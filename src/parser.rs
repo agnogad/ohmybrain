@@ -119,9 +119,9 @@ pub fn parse_frontmatter(raw: &str) -> (Frontmatter, String) {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if trimmed.starts_with("- ") {
+        if let Some(rest) = trimmed.strip_prefix("- ") {
             if let Some(ref key) = current_list_key {
-                let item = trimmed[2..]
+                let item = rest
                     .trim()
                     .trim_matches('"')
                     .trim_matches('\'')
@@ -380,13 +380,19 @@ pub fn extract_links(content: &str) -> (Vec<TypedLink>, Vec<String>) {
 pub fn parse_decisions(node_id: &str, rel_path: &str, body: &str, role: &str) -> (NodeDecisions, Vec<DecisionItem>) {
     static DEC_RE: OnceLock<Regex> = OnceLock::new();
     let re = DEC_RE.get_or_init(|| {
-        Regex::new(r"\[(ACTIVE|HYPOTHESIS|SUPERSEDED|REJECTED)\]\s*(?:\*\*([^*]+)\*\*)?(.*)").unwrap()
+        Regex::new(r"\[(ACTIVE|HYPOTHESIS|SUPERSEDED|REJECTED|DEAD-END)\]\s*(?:\*\*([^*]+)\*\*)?(.*)").unwrap()
     });
 
     let mut counts = NodeDecisions::default();
     let mut items = Vec::new();
 
-    if role != "decisions" && !body.contains("[ACTIVE]") && !body.contains("[REJECTED]") && !body.contains("[SUPERSEDED]") && !body.contains("[HYPOTHESIS]") {
+    if role != "decisions"
+        && !body.contains("[ACTIVE]")
+        && !body.contains("[REJECTED]")
+        && !body.contains("[SUPERSEDED]")
+        && !body.contains("[HYPOTHESIS]")
+        && !body.contains("[DEAD-END]")
+    {
         return (counts, items);
     }
 
@@ -399,6 +405,7 @@ pub fn parse_decisions(node_id: &str, rel_path: &str, body: &str, role: &str) ->
                 "hypothesis" => counts.hypothesis += 1,
                 "superseded" => counts.superseded += 1,
                 "rejected" => counts.rejected += 1,
+                "dead-end" => counts.dead_end += 1,
                 _ => {}
             }
             let raw_head = cap.get(2).map(|m| m.as_str().trim()).unwrap_or("");

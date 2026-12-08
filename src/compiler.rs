@@ -95,47 +95,46 @@ fn filter_scoped_lines(text: &str, domain_id: Option<&str>) -> String {
     out.join("\n")
 }
 
-pub fn compile_context(
+struct Candidate {
+    node_id: String,
+    path: String,
+    heading: String,
+    role: String,
+    updated: String,
+    freshness_pct: u64,
+    text: String,
+    score: f64,
+    rendered: String,
+    tokens: usize,
+}
+
+fn format_block(path: &str, heading: &str, updated: &str, text: &str) -> String {
+    format!(
+        "### {} · `{}`\n[source: {}#{}, updated: {}]\n\n{}\n",
+        heading, path, path, heading, updated, text
+    )
+}
+
+fn collect_candidates(
     snapshot: &BrainSnapshot,
     domain: Option<&str>,
     query: Option<&str>,
     max_tokens: usize,
     include_core: bool,
     include_raw: bool,
-) -> CompiledContext {
-    let t0 = Instant::now();
+) -> (String, String, usize, Vec<Candidate>) {
     let budget = max_tokens.clamp(250, 8000);
-    let q_str = query.unwrap_or("").trim();
+    let q_str = query.unwrap_or("").trim().to_string();
     let domain_id = resolve_domain_id(snapshot, domain);
 
-    let query_terms = tokenize(q_str);
+    let query_terms = tokenize(&q_str);
     let mut search_boost: HashMap<String, f64> = HashMap::new();
     if !q_str.is_empty() {
-        let sr = hybrid_search(snapshot, q_str, domain_id.as_deref(), 16);
+        let sr = hybrid_search(snapshot, &q_str, domain_id.as_deref(), 16);
         for hit in sr.hits {
             search_boost.insert(hit.id, hit.score);
         }
     }
-
-    struct Candidate {
-        node_id: String,
-        path: String,
-        heading: String,
-        role: String,
-        updated: String,
-        freshness_pct: u64,
-        text: String,
-        score: f64,
-        rendered: String,
-        tokens: usize,
-    }
-
-    let format_block = |path: &str, heading: &str, updated: &str, text: &str| -> String {
-        format!(
-            "### {} · `{}`\n[source: {}#{}, updated: {}]\n\n{}\n",
-            heading, path, path, heading, updated, text
-        )
-    };
 
     let mut candidates: Vec<Candidate> = Vec::new();
 
@@ -206,13 +205,26 @@ pub fn compile_context(
     }
 
     candidates.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    let dom_label = domain_id.unwrap_or_else(|| "global".into());
+    (dom_label, q_str, budget, candidates)
+}
 
-    let dom_label = domain_id.clone().unwrap_or_else(|| "global".into());
+pub fn compile_context(
+    snapshot: &BrainSnapshot,
+    domain: Option<&str>,
+    query: Option<&str>,
+    max_tokens: usize,
+    include_core: bool,
+    include_raw: bool,
+) -> CompiledContext {
+    let t0 = Instant::now();
+    let (dom_label, q_str, budget, candidates) =
+        collect_candidates(snapshot, domain, query, max_tokens, include_core, include_raw);
     let header = format!(
         "# Context Brief (`{}`)\n> Budget: {} tokens · Query: {}\n\n",
         dom_label,
         budget,
-        if q_str.is_empty() { "overview" } else { q_str }
+        if q_str.is_empty() { "overview" } else { &q_str }
     );
     let mut used_tokens = estimate_tokens(&header);
     let mut packed: Vec<Candidate> = Vec::new();
@@ -277,11 +289,112 @@ pub fn compile_context(
         used_tokens: estimate_tokens(&markdown),
         max_tokens: budget,
         domain: dom_label,
-        query: q_str.to_string(),
+        query: q_str,
         markdown,
         included_nodes,
         included_sections,
         omitted_count,
         elapsed_ms,
     }
+}
+
+/// Progressive-disclosure index: returns compact entries with token cost so agents
+/// only pull full sections via `brain_section` when needed.
+pub fn compile_context_index(
+    snapshot: &BrainSnapshot,
+    domain: Option<&str>,
+    query: Option<&str>,
+    max_tokens: usize,
+    include_core: bool,
+    include_raw: bool,
+) -> CompiledContext {
+    let t0 = Instant::now();
+    let (dom_label, q_str, budget, candidates) =
+        collect_candidates(snapshot, domain, query, max_tokens, include_core, include_raw);
+
+    let header = format!(
+        "# Context Index (`{}`)\n> Budget: {} tokens · Query: {} · Use `brain_section` to fetch full text.\n\n",
+        dom_label,
+        budget,
+        if q_str.is_empty() { "overview" } else { &q_str }
+    );
+    let mut markdown = header;
+    let mut used_tokens = estimate_tokens(&markdown);
+    let mut included_set: HashSet<String> = HashSet::new();
+    let mut included_sections: Vec<CompiledSection> = Vec::new();
+    let mut omitted_count = 0usize;
+
+    for cand in candidates {
+        let line = format!(
+            "- **{}** · `{}` [{} · {}% · ~{} tok · {}]\n",
+            cand.heading, cand.path, cand.role, cand.freshness_pct, cand.tokens, cand.updated
+        );
+        let line_tokens = estimate_tokens(&line);
+        if used_tokens + line_tokens <= budget {
+            used_tokens += line_tokens;
+            markdown.push_str(&line);
+            included_set.insert(cand.node_id.clone());
+            included_sections.push(CompiledSection {
+                node_id: cand.node_id,
+                path: cand.path,
+                heading: cand.heading,
+                role: cand.role,
+                tokens: cand.tokens,
+                freshness_pct: cand.freshness_pct,
+                updated: cand.updated,
+            });
+        } else {
+            omitted_count += 1;
+        }
+    }
+
+    let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+    CompiledContext {
+        used_tokens: estimate_tokens(&markdown),
+        max_tokens: budget,
+        domain: dom_label,
+        query: q_str,
+        markdown,
+        included_nodes: included_set.into_iter().collect(),
+        included_sections,
+        omitted_count,
+        elapsed_ms,
+    }
+}
+
+/// Fetch a single note or heading section from the snapshot, enforcing visibility isolation.
+pub fn read_section(snapshot: &BrainSnapshot, path: &str, heading: Option<&str>) -> Result<String, String> {
+    let target = path.trim().replace('\\', "/");
+    let target_no_ext = target.trim_end_matches(".md");
+    let node = snapshot
+        .nodes
+        .iter()
+        .find(|n| n.path == target || n.id == target_no_ext || n.path.trim_end_matches(".md") == target_no_ext)
+        .ok_or_else(|| format!("Note not found: {}", path))?;
+
+    if node.visibility == "private" || node.visibility == "untrusted" {
+        return Err(format!("Access denied: '{}' is {}", node.path, node.visibility));
+    }
+
+    let doc = snapshot
+        .docs
+        .get(&node.id)
+        .ok_or_else(|| format!("Document content unavailable for {}", node.path))?;
+
+    if let Some(h) = heading.map(str::trim).filter(|s| !s.is_empty()) {
+        let norm_h = normalize_text(h);
+        let matched = doc
+            .sections
+            .iter()
+            .find(|s| normalize_text(&s.heading) == norm_h)
+            .or_else(|| doc.sections.iter().find(|s| normalize_text(&s.heading).contains(&norm_h)))
+            .ok_or_else(|| format!("Section '{}' not found in {}", h, node.path))?;
+        return Ok(format_block(&node.path, &matched.heading, &node.updated, &matched.text));
+    }
+
+    let mut out = format!("# {} · `{}`\n[updated: {}, role: {}]\n\n", node.title, node.path, node.updated, node.role);
+    for sec in &doc.sections {
+        out.push_str(&format!("## {}\n{}\n\n", sec.heading, sec.text));
+    }
+    Ok(out)
 }

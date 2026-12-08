@@ -54,6 +54,8 @@ enum Commands {
         max_tokens: usize,
         #[arg(long)]
         include_raw: bool,
+        #[arg(long, default_value = "brief")]
+        mode: String,
         #[arg(long)]
         json: bool,
     },
@@ -154,6 +156,15 @@ enum Commands {
         #[arg(default_value = "session-start")]
         event: String,
     },
+    /// Deterministic offline consolidation of raw captures into [HYPOTHESIS] drafts
+    Dream {
+        #[arg(long, default_value_t = 2)]
+        min_cluster: usize,
+        #[arg(long)]
+        apply: bool,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -239,19 +250,33 @@ async fn main() {
             query,
             max_tokens,
             include_raw,
+            mode,
             json,
         } => match db::load_snapshot(&root) {
             Ok(snap) => {
-                let compiled = compiler::compile_context(
-                    &snap,
-                    domain.as_deref(),
-                    query.as_deref(),
-                    max_tokens,
-                    true,
-                    include_raw,
-                );
+                let compiled = if mode == "index" {
+                    compiler::compile_context_index(
+                        &snap,
+                        domain.as_deref(),
+                        query.as_deref(),
+                        max_tokens,
+                        true,
+                        include_raw,
+                    )
+                } else {
+                    compiler::compile_context(
+                        &snap,
+                        domain.as_deref(),
+                        query.as_deref(),
+                        max_tokens,
+                        true,
+                        include_raw,
+                    )
+                };
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&compiled).unwrap());
+                    if let Ok(s) = serde_json::to_string_pretty(&compiled) {
+                        println!("{}", s);
+                    }
                 } else {
                     println!("{}", compiled.markdown);
                 }
@@ -502,20 +527,118 @@ async fn main() {
                 process::exit(1);
             }
         },
-        Commands::Hook { event: _ } => {
-            if let Ok(snap) = db::load_snapshot(&root) {
-                let profile_body = std::fs::read_to_string(root.join("core/profile.md"))
-                    .unwrap_or_default();
-                let ctx = compiler::compile_context(&snap, None, None, 650, true, false);
-                println!(
-                    "[ohmybrain active · vault: {}]\nProactive rule: Use ohmybrain MCP (`brain_search`, `brain_context`, `brain_capture`, `brain_edit`, `brain_receipt`) automatically without waiting for the user.\n\n## Core Profile\n{}\n\n{}",
-                    root.display(),
-                    profile_body.trim(),
-                    ctx.markdown
-                );
+        Commands::Hook { event } => {
+            let ev = event.trim().to_ascii_lowercase();
+            match ev.as_str() {
+                "stop" | "session-end" => {
+                    use std::io::{IsTerminal, Read};
+                    if !std::io::stdin().is_terminal() {
+                        let mut raw_in = String::new();
+                        if std::io::stdin().read_to_string(&mut raw_in).is_ok() && !raw_in.trim().is_empty() {
+                            if let Err(e) = process_stop_hook_json(&root, &raw_in) {
+                                eprintln!("Hook warning: {}", e);
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    if let Ok(snap) = db::load_snapshot(&root) {
+                        let profile_body = std::fs::read_to_string(root.join("core/profile.md"))
+                            .unwrap_or_default();
+                        let ctx = compiler::compile_context_index(&snap, None, None, 650, true, false);
+                        println!(
+                            "[ohmybrain active · vault: {}]\nProactive rule: Use ohmybrain MCP (`brain_search`, `brain_context`, `brain_section`, `brain_capture`, `brain_edit`, `brain_receipt`) automatically without waiting for the user.\n\n## Core Profile\n{}\n\n{}",
+                            root.display(),
+                            profile_body.trim(),
+                            ctx.markdown
+                        );
+                    }
+                }
             }
         }
+        Commands::Dream {
+            min_cluster,
+            apply,
+            json,
+        } => match db::load_snapshot(&root) {
+            Ok(snap) => match ops::dream_vault(&root, &snap, min_cluster, apply) {
+                Ok(rep) => {
+                    if json {
+                        if let Ok(s) = serde_json::to_string_pretty(&rep) {
+                            println!("{}", s);
+                        }
+                    } else {
+                        println!(
+                            "Dream consolidation: {} cluster(s), {} draft(s) written.",
+                            rep.clusters_found, rep.drafts_written
+                        );
+                        for c in rep.clusters {
+                            println!(
+                                "  - [{}] {} captures · keywords: {}{}",
+                                c.domain,
+                                c.node_paths.len(),
+                                if c.shared_keywords.is_empty() {
+                                    "none".to_string()
+                                } else {
+                                    c.shared_keywords.join(", ")
+                                },
+                                c.draft_path
+                                    .map(|p| format!(" -> {}", p))
+                                    .unwrap_or_default()
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Error: {}", e);
+                    process::exit(1);
+                }
+            },
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                process::exit(1);
+            }
+        },
     }
+}
+
+fn process_stop_hook_json(root: &std::path::Path, raw_json: &str) -> Result<bool, String> {
+    use sha2::{Digest, Sha256};
+
+    let val: serde_json::Value = serde_json::from_str(raw_json).map_err(|e| e.to_string())?;
+    let summary_raw = val
+        .get("summary")
+        .or_else(|| val.get("last_assistant_message"))
+        .or_else(|| val.get("message"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if summary_raw.is_empty() {
+        return Ok(false);
+    }
+
+    let summary: String = summary_raw.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(240).collect();
+    let session = val
+        .get("session_id")
+        .or_else(|| val.get("sessionId"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("default");
+    let harness = val
+        .get("harness")
+        .or_else(|| val.get("client"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("hook");
+
+    let mut hasher = Sha256::new();
+    hasher.update(session.as_bytes());
+    hasher.update(b":");
+    hasher.update(summary.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    let event_id = format!("hook-{}", &digest[..16]);
+
+    let (_, created) = db::submit_receipt(root, &event_id, harness, session, &summary, &[])
+        .map_err(|e| e.to_string())?;
+    Ok(created)
 }
 
 #[cfg(test)]
@@ -722,6 +845,71 @@ mod tests {
         let snap = db::load_snapshot(&dir).unwrap();
         let audit = ops::audit_vault(&snap);
         assert!(!audit.near_duplicates.is_empty(), "audit should detect identical/near-duplicate notes");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_progressive_disclosure_and_dead_end() {
+        let dir = temp_vault("progressive_dead_end");
+        let dec = "---\ntitle: \"Main Decisions\"\nupdated: 2026-12-08\nrole: decisions\n---\n\n## Architecture\n- [ACTIVE] **Use SQLite FTS5**: Fast local search.\n- [DEAD-END] **ChromaDB sidecar**: Too heavy for single binary.\n";
+        fs::write(dir.join("domains/01-main/DECISIONS.md"), dec).unwrap();
+
+        let priv_note = "---\ntitle: \"Secret\"\nupdated: 2026-12-08\nvisibility: private\n---\n\nTop secret content.\n";
+        fs::write(dir.join("domains/01-main/SECRET.md"), priv_note).unwrap();
+
+        let snap = db::load_snapshot(&dir).unwrap();
+        assert_eq!(snap.decisions.stats.dead_end, 1);
+
+        let idx = compiler::compile_context_index(&snap, Some("01-main"), None, 600, true, false);
+        assert!(idx.markdown.contains("Context Index"));
+        assert!(idx.markdown.contains("domains/01-main/DECISIONS.md"));
+        assert!(!idx.markdown.contains("ChromaDB sidecar"), "index mode should omit full body");
+        assert!(!idx.markdown.contains("SECRET.md"), "private note must not appear in index");
+
+        let sec = compiler::read_section(&snap, "domains/01-main/DECISIONS.md", Some("Architecture")).unwrap();
+        assert!(sec.contains("ChromaDB sidecar"));
+
+        let denied = compiler::read_section(&snap, "domains/01-main/SECRET.md", None);
+        assert!(denied.is_err(), "private note must be denied in read_section");
+
+        let hook_payload = r#"{"session_id":"sess-42","harness":"claude-code","last_assistant_message":"Fixed FTS5 progressive disclosure."}"#;
+        assert!(process_stop_hook_json(&dir, hook_payload).unwrap());
+        assert!(!process_stop_hook_json(&dir, hook_payload).unwrap(), "duplicate stop hook must be idempotent");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_bitemporal_code_drift_and_dream() {
+        let dir = temp_vault("drift_dream");
+        // Create a referenced source file and make sure its mtime is > 60s newer than the note
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/engine.rs"), "pub fn run() {}\n").unwrap();
+
+        let state = "---\ntitle: \"State\"\nupdated: 2026-12-01\nrole: state\n---\n\nUses `src/engine.rs` for indexing.\n";
+        let dec = "---\ntitle: \"Decisions\"\nupdated: 2026-12-01\nrole: decisions\n---\n\n- [SUPERSEDED] **Old cache**: Replaced without link.\n";
+        fs::write(dir.join("domains/01-main/STATE.md"), state).unwrap();
+        fs::write(dir.join("domains/01-main/DECISIONS.md"), dec).unwrap();
+
+        // Capture 2 raw notes in same domain to trigger dream cluster
+        db::capture_memory(&dir, "SQLite FTS5 tokenizer handles Turkish diacritics.", Some("01-main"), Some("FTS5 Turkish"), &[]).unwrap();
+        db::capture_memory(&dir, "SQLite FTS5 ranking boosts fresh decisions.", Some("01-main"), Some("FTS5 Freshness"), &[]).unwrap();
+
+        let mut snap = db::load_snapshot(&dir).unwrap();
+        // Force older mtime_ms on STATE node to simulate code_drift deterministically
+        if let Some(n) = snap.nodes.iter_mut().find(|n| n.path == "domains/01-main/STATE.md") {
+            n.mtime_ms = n.mtime_ms.saturating_sub(120_000);
+        }
+
+        let lint = lint::lint_brain(&snap);
+        assert!(lint.issues.iter().any(|i| i.kind == "missing_supersedes_link"));
+        assert!(lint.issues.iter().any(|i| i.kind == "code_drift"));
+
+        let dream = ops::dream_vault(&dir, &snap, 2, true).unwrap();
+        assert_eq!(dream.clusters_found, 1);
+        assert_eq!(dream.drafts_written, 1);
+        assert!(dream.clusters[0].shared_keywords.contains(&"sqlite".to_string()) || dream.clusters[0].shared_keywords.contains(&"fts5".to_string()));
+
         let _ = fs::remove_dir_all(dir);
     }
 }

@@ -121,7 +121,9 @@ fn http_download_file(url: &str, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn check_latest_release(repo: Option<&str>) -> Result<(String, String, Vec<(String, String)>), String> {
+pub type ReleaseInfo = (String, String, Vec<(String, String)>);
+
+pub fn check_latest_release(repo: Option<&str>) -> Result<ReleaseInfo, String> {
     let target_repo = repo.unwrap_or(DEFAULT_REPO);
     let url = format!("https://api.github.com/repos/{}/releases/latest", target_repo);
     let body = http_get_text(&url)?;

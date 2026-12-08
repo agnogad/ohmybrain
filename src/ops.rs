@@ -265,3 +265,147 @@ pub fn doctor_report(root: &Path, snapshot: &BrainSnapshot) -> Result<DoctorRepo
         registered_mcp_clients,
     })
 }
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DreamCluster {
+    pub domain: String,
+    pub node_paths: Vec<String>,
+    pub node_titles: Vec<String>,
+    pub shared_keywords: Vec<String>,
+    pub draft_path: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DreamReport {
+    pub clusters_found: usize,
+    pub drafts_written: usize,
+    pub clusters: Vec<DreamCluster>,
+}
+
+/// Deterministic offline consolidation: groups raw captures by domain, surfaces shared
+/// keywords, and optionally writes `[HYPOTHESIS]` synthesis drafts linking them.
+pub fn dream_vault(
+    root: &Path,
+    snapshot: &BrainSnapshot,
+    min_cluster: usize,
+    apply: bool,
+) -> Result<DreamReport, BrainError> {
+    use std::collections::HashMap;
+
+    let min_size = min_cluster.max(2);
+    let mut by_domain: HashMap<String, Vec<&crate::model::Node>> = HashMap::new();
+
+    for node in &snapshot.nodes {
+        if node.layer != "raw"
+            || node.role != "raw-capture"
+            || node.visibility == "private"
+            || node.visibility == "untrusted"
+            || node.validity == "rejected"
+            || node.path.contains("/dream-")
+        {
+            continue;
+        }
+        let dom = node
+            .domains
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "general".to_string());
+        by_domain.entry(dom).or_default().push(node);
+    }
+
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let mut clusters = Vec::new();
+    let mut drafts_written = 0usize;
+
+    let mut domains_sorted: Vec<String> = by_domain.keys().cloned().collect();
+    domains_sorted.sort();
+
+    for dom in domains_sorted {
+        let nodes = &by_domain[&dom];
+        if nodes.len() < min_size {
+            continue;
+        }
+
+        let mut freq: HashMap<String, usize> = HashMap::new();
+        for n in nodes {
+            let mut seen = HashSet::new();
+            let text = snapshot
+                .docs
+                .get(&n.id)
+                .map(|d| d.body.as_str())
+                .unwrap_or(&n.excerpt);
+            for tok in tokenize(&format!("{} {}", n.title, text)) {
+                if tok.len() >= 4 && seen.insert(tok.clone()) {
+                    *freq.entry(tok).or_insert(0) += 1;
+                }
+            }
+        }
+
+        let mut kw: Vec<(String, usize)> = freq
+            .into_iter()
+            .filter(|(_, c)| *c >= 2)
+            .collect();
+        kw.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let shared_keywords: Vec<String> = kw.into_iter().take(6).map(|(k, _)| k).collect();
+
+        let node_paths: Vec<String> = nodes.iter().map(|n| n.path.clone()).collect();
+        let node_titles: Vec<String> = nodes.iter().map(|n| n.title.clone()).collect();
+
+        let mut draft_path = None;
+        if apply {
+            let safe_dom: String = dom
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+                .collect();
+            let rel = format!("raw/captures/dream-{}-{}.md", safe_dom, today);
+            let full = root.join(&rel);
+            if !full.exists() {
+                if let Some(parent) = full.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut md = format!(
+                    "---\ntitle: \"Dream Synthesis · {}\"\nupdated: {}\nrole: raw-capture\ndomains: [{}]\ntags: [dream, synthesis]\n---\n\n## Consolidated Captures ({})\n",
+                    dom,
+                    today,
+                    dom,
+                    nodes.len()
+                );
+                for n in nodes {
+                    let link_target = n.path.trim_end_matches(".md");
+                    md.push_str(&format!("- [[{}]] — {}\n", link_target, n.title));
+                }
+                if !shared_keywords.is_empty() {
+                    md.push_str(&format!(
+                        "\n## Recurring Themes\n- [HYPOTHESIS] **{}**: Shared across {} captures ({}).\n",
+                        shared_keywords.join(", "),
+                        nodes.len(),
+                        today
+                    ));
+                }
+                fs::write(&full, md)?;
+                drafts_written += 1;
+                draft_path = Some(rel);
+            }
+        }
+
+        clusters.push(DreamCluster {
+            domain: dom,
+            node_paths,
+            node_titles,
+            shared_keywords,
+            draft_path,
+        });
+    }
+
+    if drafts_written > 0 {
+        let _ = sync_vault(root);
+    }
+
+    Ok(DreamReport {
+        clusters_found: clusters.len(),
+        drafts_written,
+        clusters,
+    })
+}

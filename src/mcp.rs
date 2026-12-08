@@ -1,10 +1,10 @@
-use crate::compiler::compile_context;
+use crate::compiler::{compile_context, compile_context_index, read_section};
 use crate::db::{
     capture_memory, create_task, list_recap, load_snapshot, note_edit, record_feedback,
     submit_receipt, update_task,
 };
 use crate::lint::lint_brain;
-use crate::ops::{audit_vault, compact_vault};
+use crate::ops::{audit_vault, compact_vault, dream_vault};
 use crate::search::hybrid_search;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
@@ -47,7 +47,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "brain_context",
-            "description": "Compile a strictly token-budgeted, source-cited context brief for a domain and/or query.",
+            "description": "Compile a strictly token-budgeted, source-cited context brief (or compact progressive-disclosure 'index') for a domain and/or query.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -55,8 +55,21 @@ fn tool_definitions() -> Value {
                     "query": { "type": "string", "description": "Optional task focus." },
                     "maxTokens": { "type": "number", "description": "Hard token budget (250-8000, default 1400)." },
                     "includeCore": { "type": "boolean", "description": "Include core principles/handoff (default true)." },
-                    "includeRaw": { "type": "boolean", "description": "Include raw captures (default false)." }
+                    "includeRaw": { "type": "boolean", "description": "Include raw captures (default false)." },
+                    "mode": { "type": "string", "enum": ["brief", "index"], "description": "'brief' (default full excerpts) or 'index' (compact progressive-disclosure table)." }
                 }
+            }
+        },
+        {
+            "name": "brain_section",
+            "description": "Fetch full markdown for a specific note or heading section (use after brain_context mode='index'). Enforces private/untrusted isolation.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Relative note path (e.g. domains/01-main/DECISIONS.md)." },
+                    "heading": { "type": "string", "description": "Optional section heading to fetch; omit for full note." }
+                },
+                "required": ["path"]
             }
         },
         {
@@ -168,6 +181,17 @@ fn tool_definitions() -> Value {
                     "maxChars": { "type": "number", "description": "Character threshold (default 4000)." }
                 }
             }
+        },
+        {
+            "name": "brain_dream",
+            "description": "Deterministic offline consolidation: cluster raw captures by domain and optionally write [HYPOTHESIS] synthesis drafts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "minCluster": { "type": "number", "description": "Minimum captures per domain to form a cluster (default 2)." },
+                    "apply": { "type": "boolean", "description": "Write synthesis draft files (default false)." }
+                }
+            }
         }
     ])
 }
@@ -200,8 +224,13 @@ fn handle_tool_call(root: &Path, viewer_port: u16, name: &str, args: &Value) -> 
             let max_tokens = args.get("maxTokens").and_then(|v| v.as_u64()).unwrap_or(1400) as usize;
             let include_core = args.get("includeCore").and_then(|v| v.as_bool()).unwrap_or(true);
             let include_raw = args.get("includeRaw").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mode = args.get("mode").and_then(|v| v.as_str()).unwrap_or("brief");
             let snap = load_snapshot(root).map_err(|e| e.to_string())?;
-            let compiled = compile_context(&snap, domain, query, max_tokens, include_core, include_raw);
+            let compiled = if mode == "index" {
+                compile_context_index(&snap, domain, query, max_tokens, include_core, include_raw)
+            } else {
+                compile_context(&snap, domain, query, max_tokens, include_core, include_raw)
+            };
             fire_synapse(
                 viewer_port,
                 json!({
@@ -211,10 +240,27 @@ fn handle_tool_call(root: &Path, viewer_port: u16, name: &str, args: &Value) -> 
                     "query": compiled.query,
                     "tokens": compiled.used_tokens,
                     "nodeIds": compiled.included_nodes.iter().take(8).cloned().collect::<Vec<_>>(),
-                    "summary": format!("MCP context [{}] · {}/{} tok", compiled.domain, compiled.used_tokens, compiled.max_tokens)
+                    "summary": format!("MCP context ({}) [{}] · {}/{} tok", mode, compiled.domain, compiled.used_tokens, compiled.max_tokens)
                 }),
             );
             Ok(compiled.markdown)
+        }
+        "brain_section" => {
+            let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let heading = args.get("heading").and_then(|v| v.as_str());
+            let snap = load_snapshot(root).map_err(|e| e.to_string())?;
+            let content = read_section(&snap, path, heading)?;
+            let node_id = path.trim().trim_end_matches(".md").to_string();
+            fire_synapse(
+                viewer_port,
+                json!({
+                    "source": "mcp",
+                    "action": "section",
+                    "nodeIds": [node_id],
+                    "summary": format!("MCP section → {}", path)
+                }),
+            );
+            Ok(content)
         }
         "brain_capture" => {
             let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
@@ -340,6 +386,13 @@ fn handle_tool_call(root: &Path, viewer_port: u16, name: &str, args: &Value) -> 
         "brain_compact" => {
             let max_chars = args.get("maxChars").and_then(|v| v.as_u64()).unwrap_or(4000) as usize;
             let res = compact_vault(root, max_chars).map_err(|e| e.to_string())?;
+            Ok(serde_json::to_string_pretty(&res).unwrap_or_default())
+        }
+        "brain_dream" => {
+            let min_cluster = args.get("minCluster").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
+            let apply = args.get("apply").and_then(|v| v.as_bool()).unwrap_or(false);
+            let snap = load_snapshot(root).map_err(|e| e.to_string())?;
+            let res = dream_vault(root, &snap, min_cluster, apply).map_err(|e| e.to_string())?;
             Ok(serde_json::to_string_pretty(&res).unwrap_or_default())
         }
         _ => Err(format!("Unknown tool: {}", name)),

@@ -155,6 +155,80 @@ pub fn lint_brain(snapshot: &BrainSnapshot) -> LintReport {
         }
     }
 
+    // 6. Bi-temporal chain: [SUPERSEDED] decisions must point to a replacement via [[...|supersedes]] or [[...]]
+    for (idx, dec) in snapshot.decisions.items.iter().enumerate() {
+        if dec.status == "superseded" {
+            let has_link_in_text = dec.text.contains("[[");
+            let has_typed_supersedes = node_map
+                .get(dec.node_id.as_str())
+                .map(|n| n.typed_links.iter().any(|l| l.relation == "supersedes" || l.relation == "superseded_by"))
+                .unwrap_or(false);
+            if !has_link_in_text && !has_typed_supersedes {
+                push_issue(LintIssue {
+                    id: format!("superseded-nolink-{}-{}", dec.node_id, idx),
+                    severity: "warn".into(),
+                    kind: "missing_supersedes_link".into(),
+                    node_id: dec.node_id.clone(),
+                    path: dec.path.clone(),
+                    title: dec.title.clone(),
+                    target: None,
+                    message: if is_tr {
+                        format!("SUPERSEDED karar '{}' yerine geçen [[hedef|supersedes]] bağlantısı içermiyor", dec.title)
+                    } else {
+                        format!("SUPERSEDED decision '{}' is missing a [[replacement|supersedes]] link", dec.title)
+                    },
+                });
+            }
+        }
+    }
+
+    // 7. Code-drift: referenced local source files modified after the note's mtime
+    for node in &snapshot.nodes {
+        if node.layer != "compiled" && node.role != "task" {
+            continue;
+        }
+        let Some(doc) = snapshot.docs.get(&node.id) else {
+            continue;
+        };
+        let mut checked_paths: HashSet<String> = HashSet::new();
+        for segment in doc.body.split('`').skip(1).step_by(2) {
+            let cand = segment.trim();
+            if cand.is_empty()
+                || cand.len() > 140
+                || cand.contains(' ')
+                || !cand.contains('/')
+                || cand.starts_with("http")
+                || !checked_paths.insert(cand.to_string())
+            {
+                continue;
+            }
+            let full = snapshot.root.join(cand);
+            if let Ok(meta) = std::fs::metadata(&full) {
+                if let Ok(modified) = meta.modified() {
+                    if let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH) {
+                        let file_ms = dur.as_millis() as u64;
+                        if file_ms > node.mtime_ms.saturating_add(60_000) {
+                            push_issue(LintIssue {
+                                id: format!("drift-{}-{}", node.id, checked_paths.len()),
+                                severity: "warn".into(),
+                                kind: "code_drift".into(),
+                                node_id: node.id.clone(),
+                                path: node.path.clone(),
+                                title: node.title.clone(),
+                                target: Some(cand.to_string()),
+                                message: if is_tr {
+                                    format!("Kod kayması: `{}` dosyası bu nottan sonra değişmiş", cand)
+                                } else {
+                                    format!("Code drift: `{}` was modified after this note", cand)
+                                },
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let errors = issues.iter().filter(|i| i.severity == "error").count();
     let warnings = issues.iter().filter(|i| i.severity == "warn").count();
     let infos = issues.iter().filter(|i| i.severity == "info").count();

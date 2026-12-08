@@ -439,7 +439,12 @@ pub fn load_snapshot(root: &Path) -> Result<BrainSnapshot, BrainError> {
         decision_stats.hypothesis += dec_counts.hypothesis;
         decision_stats.superseded += dec_counts.superseded;
         decision_stats.rejected += dec_counts.rejected;
-        decision_stats.total += dec_counts.active + dec_counts.hypothesis + dec_counts.superseded + dec_counts.rejected;
+        decision_stats.dead_end += dec_counts.dead_end;
+        decision_stats.total += dec_counts.active
+            + dec_counts.hypothesis
+            + dec_counts.superseded
+            + dec_counts.rejected
+            + dec_counts.dead_end;
         all_decisions.extend(dec_items);
 
         let sections = extract_sections(&body, &title);
