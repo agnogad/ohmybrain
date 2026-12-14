@@ -155,7 +155,12 @@ const btnInspectorClose = document.getElementById('btn-inspector-close');
 const inspTabs = [...document.querySelectorAll('.insp-tab')];
 const paneHealth = document.getElementById('pane-health');
 const paneCompiler = document.getElementById('pane-compiler');
+const panePeer = document.getElementById('pane-peer');
 const paneDomain = document.getElementById('pane-domain');
+const peerSummaryEl = document.getElementById('peer-summary');
+const peerConclusionsEl = document.getElementById('peer-conclusions');
+const reflectOutputEl = document.getElementById('reflect-output');
+const btnRunReflect = document.getElementById('btn-run-reflect');
 const healthBigScore = document.getElementById('health-big-score');
 const healthGrade = document.getElementById('health-grade');
 const healthSubmetrics = document.getElementById('health-submetrics');
@@ -300,6 +305,7 @@ function renderHoverCard(node, cx, cy) {
     <div class="hover-card-metrics">
       <span>${node.words || 0} ${L.words}</span>
       <span>${deg} ${L.linksShort}</span>
+      <span>${node.memoryType || 'world'} · ${Math.round((node.confidence ?? 0.85) * 100)}%</span>
       ${decParts.length ? `<span>${decParts.join(' · ')}</span>` : ''}
       ${node.issueCount ? `<span class="is-warn">${node.issueCount} !</span>` : ''}
     </div>
@@ -500,8 +506,53 @@ function switchInspectorTab(tab) {
   inspTabs.forEach((b) => b.classList.toggle('is-active', b.dataset.tab === tab));
   paneHealth.hidden = tab !== 'health';
   paneCompiler.hidden = tab !== 'compiler';
+  panePeer.hidden = tab !== 'peer';
   paneDomain.hidden = tab !== 'domain';
   if (tab === 'health') loadLintReport();
+  if (tab === 'peer') loadPeerPanel(false);
+}
+
+async function loadPeerPanel(applyReflect = false) {
+  if (!peerSummaryEl || !peerConclusionsEl) return;
+  try {
+    const pRes = await fetch('/api/peer?peer=user', { cache: 'no-store' });
+    if (pRes.ok) {
+      const p = await pRes.json();
+      peerSummaryEl.textContent = p.summary || '';
+      peerConclusionsEl.innerHTML = '';
+      if (!p.conclusions || p.conclusions.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'insp-desc';
+        empty.textContent = 'Henüz çıkarım yok.';
+        peerConclusionsEl.appendChild(empty);
+      } else {
+        for (const c of p.conclusions) {
+          const row = document.createElement('div');
+          row.className = 'lint-issue';
+          row.textContent = `[${c.category} · ${Math.round((c.confidence ?? 0.85) * 100)}%] ${c.statement}`;
+          peerConclusionsEl.appendChild(row);
+        }
+      }
+    }
+    const rRes = await fetch(`/api/reflect?peer=user&apply=${applyReflect ? 'true' : 'false'}`, {
+      method: applyReflect ? 'POST' : 'GET',
+      cache: 'no-store',
+    });
+    if (rRes.ok && reflectOutputEl) {
+      const r = await rRes.json();
+      reflectOutputEl.innerHTML = '';
+      const head = document.createElement('div');
+      head.className = 'lint-issue';
+      head.textContent = `Kümeler: ${r.clustersFound} · Taslak: ${r.draftsWritten} · Çıkarım: ${r.conclusionsSynthesized} · Çelişki: ${(r.contradictions || []).length}`;
+      reflectOutputEl.appendChild(head);
+      for (const al of r.contradictions || []) {
+        const warn = document.createElement('div');
+        warn.className = 'lint-issue is-warn';
+        warn.textContent = `! [${al.domain}] ${al.nodeA} <-> ${al.nodeB}: ${al.reason}`;
+        reflectOutputEl.appendChild(warn);
+      }
+    }
+  } catch (_) {}
 }
 
 async function openNodeById(nodeId, fly = true) {
@@ -515,7 +566,7 @@ async function openNodeById(nodeId, fly = true) {
   isEditing = false;
 
   readerPath.textContent = doc.path;
-  readerKind.textContent = layerLabel(node);
+  readerKind.textContent = `${layerLabel(node)} · ${node.memoryType || 'world'} · ${Math.round((node.confidence ?? 0.85) * 100)}%`;
   readerDate.textContent = doc.updated || '';
   readerFresh.textContent = `${node.freshnessPct ?? 100}%`;
   readerFresh.classList.toggle('is-stale', Boolean(node.isStale));
@@ -670,6 +721,9 @@ inspTabs.forEach((tabBtn) => {
   tabBtn.addEventListener('click', () => switchInspectorTab(tabBtn.dataset.tab));
 });
 btnRefreshLint.addEventListener('click', loadLintReport);
+if (btnRunReflect) {
+  btnRunReflect.addEventListener('click', () => loadPeerPanel(true));
+}
 
 budgetButtons.forEach((btn) => {
   btn.addEventListener('click', () => {

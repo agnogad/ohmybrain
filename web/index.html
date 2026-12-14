@@ -96,6 +96,7 @@
       <div class="inspector-tabs" role="tablist">
         <button class="insp-tab is-active" data-tab="health" id="tab-health">Sağlık</button>
         <button class="insp-tab" data-tab="compiler" id="tab-compiler">Derleyici</button>
+        <button class="insp-tab" data-tab="peer" id="tab-peer">Peer</button>
         <button class="insp-tab" data-tab="domain" id="tab-domain">+ Alan</button>
       </div>
       <button id="btn-inspector-close" class="text-action" title="Close (Esc)">Kapat</button>
@@ -180,6 +181,25 @@
             <button type="submit" id="btn-domain-create" class="action-hairline is-primary">Alanı Oluştur</button>
           </div>
         </form>
+      </section>
+
+      <!-- Tab 4: Peer Representation & Hindsight Reflect -->
+      <section id="pane-peer" class="insp-pane" hidden>
+        <p class="insp-desc">
+          Peer çıkarımları (Honcho) ve varlık kümeleme / çelişki yansıtması (Hindsight).
+        </p>
+        <div class="insp-section">
+          <div class="insp-label-row">
+            <span class="insp-label">Peer Conclusions (user)</span>
+            <button id="btn-run-reflect" class="text-action mono-xs">Reflect Çalıştır</button>
+          </div>
+          <div id="peer-summary" class="compiler-stats"></div>
+          <div id="peer-conclusions" class="lint-issues"></div>
+        </div>
+        <div class="insp-section">
+          <div class="insp-label">Reflect Çıktısı</div>
+          <div id="reflect-output" class="lint-issues"></div>
+        </div>
       </section>
     </div>
   </aside>

@@ -45,8 +45,10 @@ pub fn tokenize(input: &str) -> Vec<String> {
         .into_iter()
         .collect()
     });
-    static WORD_RE: OnceLock<Regex> = OnceLock::new();
-    let re = WORD_RE.get_or_init(|| Regex::new(r"[a-z0-9]+").unwrap());
+    static WORD_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let Some(re) = WORD_RE.get_or_init(|| Regex::new(r"[a-z0-9]+").ok()).as_ref() else {
+        return Vec::new();
+    };
 
     let norm = normalize_text(input);
     re.find_iter(&norm)
@@ -339,38 +341,41 @@ fn strip_code_spans(content: &str) -> String {
 }
 
 pub fn extract_links(content: &str) -> (Vec<TypedLink>, Vec<String>) {
-    static TYPED_RE: OnceLock<Regex> = OnceLock::new();
-    static PLAIN_RE: OnceLock<Regex> = OnceLock::new();
+    static TYPED_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static PLAIN_RE: OnceLock<Option<Regex>> = OnceLock::new();
     let typed_re = TYPED_RE.get_or_init(|| {
-        Regex::new(r"(?m)(?:^|\s)([a-zA-Z_-]+)::\s*\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]")
-            .unwrap()
+        Regex::new(r"(?m)(?:^|\s)([a-zA-Z_-]+)::\s*\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]").ok()
     });
     let plain_re =
-        PLAIN_RE.get_or_init(|| Regex::new(r"\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]").unwrap());
+        PLAIN_RE.get_or_init(|| Regex::new(r"\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]").ok());
 
     let clean_content = strip_code_spans(content);
     let mut typed = Vec::new();
     let mut typed_targets = HashSet::new();
 
-    for cap in typed_re.captures_iter(&clean_content) {
+    if let Some(typed_re) = typed_re {
+        for cap in typed_re.captures_iter(&clean_content) {
         let relation = cap[1].trim().to_lowercase();
         let target = cap[2].trim().trim_end_matches(".md").to_string();
         if !target.is_empty() && !target.contains("...") {
             typed_targets.insert(target.clone());
             typed.push(TypedLink { target, relation });
         }
+        }
     }
 
     let mut plain = Vec::new();
     let mut seen_plain = HashSet::new();
-    for cap in plain_re.captures_iter(&clean_content) {
-        let target = cap[1].trim().trim_end_matches(".md").to_string();
-        if !target.is_empty()
-            && !target.contains("...")
-            && !typed_targets.contains(&target)
-            && seen_plain.insert(target.clone())
-        {
-            plain.push(target);
+    if let Some(plain_re) = plain_re {
+        for cap in plain_re.captures_iter(&clean_content) {
+            let target = cap[1].trim().trim_end_matches(".md").to_string();
+            if !target.is_empty()
+                && !target.contains("...")
+                && !typed_targets.contains(&target)
+                && seen_plain.insert(target.clone())
+            {
+                plain.push(target);
+            }
         }
     }
 
@@ -378,10 +383,12 @@ pub fn extract_links(content: &str) -> (Vec<TypedLink>, Vec<String>) {
 }
 
 pub fn parse_decisions(node_id: &str, rel_path: &str, body: &str, role: &str) -> (NodeDecisions, Vec<DecisionItem>) {
-    static DEC_RE: OnceLock<Regex> = OnceLock::new();
-    let re = DEC_RE.get_or_init(|| {
-        Regex::new(r"\[(ACTIVE|HYPOTHESIS|SUPERSEDED|REJECTED|DEAD-END)\]\s*(?:\*\*([^*]+)\*\*)?(.*)").unwrap()
-    });
+    static DEC_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let Some(re) = DEC_RE.get_or_init(|| {
+        Regex::new(r"\[(ACTIVE|HYPOTHESIS|SUPERSEDED|REJECTED|DEAD-END)\]\s*(?:\*\*([^*]+)\*\*)?(.*)").ok()
+    }).as_ref() else {
+        return (NodeDecisions::default(), Vec::new());
+    };
 
     let mut counts = NodeDecisions::default();
     let mut items = Vec::new();
@@ -460,4 +467,168 @@ pub fn compute_freshness(
     let is_stale = (role == "state" || role == "handoff") && age_days > stale_days as f64;
 
     (freshness, freshness_pct, (age_days * 10.0).round() / 10.0, is_stale)
+}
+
+/// Infer Hindsight-style memory taxonomy (`world` | `experience` | `observation` | `belief`).
+pub fn infer_memory_type(role: &str, tags: &[String], fm: &Frontmatter, body: &str) -> String {
+    if let Some(explicit) = fm.get_str("memory_type").or_else(|| fm.get_str("memoryType")) {
+        let norm = explicit.trim().to_lowercase();
+        if matches!(norm.as_str(), "world" | "experience" | "observation" | "belief") {
+            return norm;
+        }
+    }
+    let lower_tags: Vec<String> = tags.iter().map(|t| t.to_lowercase()).collect();
+    if lower_tags.iter().any(|t| matches!(t.as_str(), "experience" | "bug" | "fix" | "lesson" | "error" | "correction")) {
+        return "experience".to_string();
+    }
+    if lower_tags.iter().any(|t| matches!(t.as_str(), "belief" | "hypothesis" | "preference" | "mental-model")) {
+        return "belief".to_string();
+    }
+    if lower_tags.iter().any(|t| matches!(t.as_str(), "observation" | "synthesis" | "dream" | "summary")) {
+        return "observation".to_string();
+    }
+
+    match role {
+        "decisions" | "principles" | "profile" => "belief".to_string(),
+        "state" | "handoff" => "observation".to_string(),
+        "task" | "receipt" => "experience".to_string(),
+        "raw-capture" | "raw-inbox" => {
+            let lower = body.to_lowercase();
+            if lower.contains("hata") || lower.contains("error") || lower.contains("fix")
+                || lower.contains("bug") || lower.contains("correction") || lower.contains("düzel")
+            {
+                "experience".to_string()
+            } else if lower.contains("[hypothesis]") || lower.contains("tercih") || lower.contains("prefer") {
+                "belief".to_string()
+            } else {
+                "world".to_string()
+            }
+        }
+        _ => "world".to_string(),
+    }
+}
+
+/// Deterministic, zero-LLM entity extraction: frontmatter `entities`, `[[wikilinks]]`,
+/// `@peer` mentions, backticked identifiers, and CamelCase/PascalCase terms.
+pub fn extract_entities(title: &str, body: &str, fm: &Frontmatter, links: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push_ent = |raw: &str| {
+        let trimmed = raw.trim().trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '_' && c != '/');
+        if trimmed.len() < 3 || trimmed.len() > 48 {
+            return;
+        }
+        let key = normalize_text(trimmed);
+        if key.len() < 3 || matches!(key.as_str(), "true" | "false" | "null" | "none" | "todo" | "note" | "http" | "https") {
+            return;
+        }
+        if seen.insert(key.clone()) {
+            out.push(key);
+        }
+    };
+
+    for e in fm.get_list("entities") {
+        push_ent(&e);
+    }
+    for l in links {
+        let stem = l.rsplit('/').next().unwrap_or(l).trim_end_matches(".md");
+        push_ent(stem);
+    }
+
+    let stripped = strip_code_spans(body);
+    let combined = format!("{} {}", title, stripped);
+
+    // @peer mentions and backticked technical identifiers in original body
+    if let Ok(re_at) = Regex::new(r"@([a-zA-Z0-9_-]{2,32})") {
+        for cap in re_at.captures_iter(&combined) {
+            if let Some(m) = cap.get(1) {
+                push_ent(m.as_str());
+            }
+        }
+    }
+    if let Ok(re_bt) = Regex::new(r"`([a-zA-Z0-9_./:-]{3,42})`") {
+        for cap in re_bt.captures_iter(body) {
+            if let Some(m) = cap.get(1) {
+                let val = m.as_str();
+                if !val.contains(' ') {
+                    push_ent(val);
+                }
+            }
+        }
+    }
+    // PascalCase / CamelCase / snake_case identifiers
+    if let Ok(re_ident) = Regex::new(r"\b([A-Z][a-z0-9]+[A-Z][a-zA-Z0-9]+|[a-z]{2,}_[a-z0-9_]{2,})\b") {
+        for cap in re_ident.captures_iter(&combined) {
+            if let Some(m) = cap.get(1) {
+                push_ent(m.as_str());
+            }
+        }
+    }
+
+    out.truncate(24);
+    out
+}
+
+pub fn char_trigrams(text: &str) -> HashSet<String> {
+    let norm = normalize_text(text);
+    let mut set = HashSet::new();
+    let chars: Vec<char> = norm.chars().collect();
+    if chars.len() < 3 {
+        if !norm.is_empty() {
+            set.insert(norm);
+        }
+        return set;
+    }
+    for w in chars.windows(3) {
+        let g: String = w.iter().collect();
+        if !g.trim().is_empty() {
+            set.insert(g);
+        }
+    }
+    set
+}
+
+pub fn trigram_similarity(a: &str, b: &str) -> f64 {
+    let ta = char_trigrams(a);
+    let tb = char_trigrams(b);
+    if ta.is_empty() || tb.is_empty() {
+        return 0.0;
+    }
+    let inter = ta.intersection(&tb).count() as f64;
+    let union = (ta.len() + tb.len()) as f64 - inter;
+    if union <= 0.0 { 0.0 } else { inter / union }
+}
+
+pub fn jaccard_tokens(a: &str, b: &str) -> f64 {
+    let ta: HashSet<String> = tokenize(a).into_iter().collect();
+    let tb: HashSet<String> = tokenize(b).into_iter().collect();
+    if ta.is_empty() || tb.is_empty() {
+        return 0.0;
+    }
+    let inter = ta.intersection(&tb).count() as f64;
+    let union = (ta.len() + tb.len()) as f64 - inter;
+    if union <= 0.0 { 0.0 } else { inter / union }
+}
+
+/// Extract optional `(since, until)` YYYY-MM-DD bounds from natural temporal hints in a query.
+pub fn extract_temporal_hint(query: &str) -> Option<(String, String)> {
+    let q = normalize_text(query);
+    let today = Utc::now().date_naive();
+    let fmt = |d: NaiveDate| d.format("%Y-%m-%d").to_string();
+
+    if q.contains("today") || q.contains("bugun") {
+        let d = fmt(today);
+        return Some((d.clone(), d));
+    }
+    if q.contains("yesterday") || q.contains("dun") {
+        let y = fmt(today - chrono::Duration::days(1));
+        return Some((y.clone(), y));
+    }
+    if q.contains("last 7 days") || q.contains("son 7 gun") || q.contains("last week") || q.contains("gecen hafta") {
+        return Some((fmt(today - chrono::Duration::days(7)), fmt(today)));
+    }
+    if q.contains("last 30 days") || q.contains("son 30 gun") || q.contains("last month") || q.contains("gecen ay") {
+        return Some((fmt(today - chrono::Duration::days(30)), fmt(today)));
+    }
+    None
 }

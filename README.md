@@ -118,18 +118,22 @@ Works with Antigravity, Claude Code, Cursor, Windsurf, Codex, and any stdio MCP 
 }
 ```
 
-### Exposed Tools (11)
-1. **`brain_search`** — Hybrid Okapi BM25 + 1-hop graph search (`aliases` & `feedback` tuned; excludes `private`/`untrusted`/`rejected`)
-2. **`brain_context`** — Token-budgeted (`250–8000` tokens), domain-isolated, source-cited markdown brief (`[kapsam:]` / `[scope:]` filtered)
-3. **`brain_capture`** — Immutable raw capture into `raw/captures/` + `log.md` append
-4. **`brain_lint`** — 0–100 health score & anti-rot diagnostics (ignores code-block syntax examples)
-5. **`brain_edit`** — SHA-256 optimistic-lock note editing
-6. **`brain_task`** — Revision-tracked task creation & status updates with `evidenceRefs` verification
-7. **`brain_receipt`** — Idempotent source-linked session receipt
-8. **`brain_recap`** — List source-linked session receipts over the last N days
-9. **`brain_feedback`** — Record retrieval feedback (`ok` | `wrong` | `stale`)
-10. **`brain_audit`** — Detect near-duplicate notes, staleness, rejected entries & broken links
-11. **`brain_compact`** — Archive older `handoff.md` / `log.md` entries verbatim into private monthly archives
+### Exposed Tools (15)
+1. **`brain_search`** — Multi-signal hybrid search: BM25 + char-trigram fuzzy + 2-hop entity/wikilink graph + RRF + temporal (`since`/`until`), `memoryType`, and `peer` filtering (`aliases` & `feedback` tuned; excludes `private`/`untrusted`/`rejected`)
+2. **`brain_context`** — Token-budgeted (`250–8000` tokens), domain-isolated, source-cited markdown brief (`[kapsam:]` / `[scope:]` filtered + active peer conclusions)
+3. **`brain_section`** — Fetch full markdown for a note or heading section (progressive disclosure)
+4. **`brain_capture`** — Smart capture into `raw/captures/` with deduplication/merge (`auto` | `update` | `force`), `memoryType` inference, and entity extraction
+5. **`brain_lint`** — 0–100 health score & anti-rot diagnostics (ignores code-block syntax examples)
+6. **`brain_edit`** — SHA-256 optimistic-lock note editing
+7. **`brain_task`** — Revision-tracked task creation & status updates with `evidenceRefs` verification
+8. **`brain_receipt`** — Idempotent source-linked session receipt
+9. **`brain_recap`** — List source-linked session receipts over the last N days
+10. **`brain_feedback`** — Record retrieval feedback (`ok` | `wrong` | `stale`)
+11. **`brain_audit`** — Detect near-duplicate notes, staleness, rejected entries & broken links
+12. **`brain_compact`** — Archive older `handoff.md` / `log.md` entries verbatim into private monthly archives
+13. **`brain_dream`** — Deterministic offline consolidation of raw captures by domain
+14. **`brain_peer`** — Honcho-style peer representation & dialectic conclusions (`user`, `agent:...`)
+15. **`brain_reflect`** — Hindsight + Honcho reflection: entity clustering, contradiction detection & peer conclusion synthesis
 
 Every MCP tool call fires a non-blocking `POST /api/synapse` pulse to the local 3D Cortex viewer (`127.0.0.1:4173`), lighting up the exact nodes accessed by the agent in real time.
 
@@ -146,6 +150,8 @@ Powered by Rust `axum` + SSE (`/api/events`) and Three.js (`web/`):
 - `POST /api/capture` — Quick capture into `raw/captures/`
 - `POST /api/domain` — Scaffold a new domain (`STATE.md`, `PLAYBOOK.md`, `DECISIONS.md`)
 - `GET /api/tasks` — List revision-tracked tasks
+- `GET /api/peer` — Peer representation & dialectic conclusions
+- `GET / POST /api/reflect` — Entity clustering, contradiction detection & conclusion synthesis
 - `POST /api/synapse` — Trigger live 3D cortical wave over SSE
 
 ---

@@ -1,12 +1,13 @@
 use crate::compiler::{compile_context, compile_context_index, read_section};
 use crate::db::{
-    capture_memory, create_domain, list_recap, list_tasks, load_snapshot, record_feedback,
-    safe_resolve_path, submit_receipt, sync_vault, BrainError,
+    build_peer_representation, capture_memory, create_domain, list_recap, list_tasks,
+    load_snapshot, record_feedback, safe_resolve_path, submit_receipt, sync_vault, BrainError,
 };
 use crate::lint::lint_brain;
-use crate::model::{Node, SynapseEvent};
+use crate::model::{Node, SearchOptions, SynapseEvent};
+use crate::ops::reflect_vault;
 use crate::parser::{parse_frontmatter, sha256_hex};
-use crate::search::hybrid_search;
+use crate::search::hybrid_search_with_opts;
 use axum::extract::{Query, State};
 use axum::http::{header, StatusCode, Uri};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -52,12 +53,12 @@ impl AppState {
             }
         }
         let payload = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
-        let _ = self.tx.send(("synapse-fire".into(), payload));
+        drop(self.tx.send(("synapse-fire".into(), payload)));
         ev
     }
 
     fn broadcast_raw(&self, event_name: &str, data: Value) {
-        let _ = self.tx.send((event_name.to_string(), data.to_string()));
+        drop(self.tx.send((event_name.to_string(), data.to_string())));
     }
 }
 
@@ -148,10 +149,16 @@ async fn api_graph(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct SearchParams {
     q: Option<String>,
     domain: Option<String>,
     limit: Option<usize>,
+    since: Option<String>,
+    until: Option<String>,
+    memory_type: Option<String>,
+    peer: Option<String>,
+    sort: Option<String>,
 }
 
 async fn api_search(
@@ -161,10 +168,63 @@ async fn api_search(
     match load_snapshot(&state.root) {
         Ok(snap) => {
             let q = params.q.unwrap_or_default();
-            let limit = params.limit.unwrap_or(12);
-            let res = hybrid_search(&snap, &q, params.domain.as_deref(), limit);
+            let opts = SearchOptions {
+                domain: params.domain.as_deref(),
+                limit: params.limit.unwrap_or(12),
+                since: params.since.as_deref(),
+                until: params.until.as_deref(),
+                memory_type: params.memory_type.as_deref(),
+                peer: params.peer.as_deref(),
+                sort: params.sort.as_deref(),
+            };
+            let res = hybrid_search_with_opts(&snap, &q, &opts);
             (StatusCode::OK, Json(json!(res)))
         }
+        Err(e) => err_resp(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct PeerParams {
+    peer: Option<String>,
+}
+
+async fn api_peer(
+    State(state): State<AppState>,
+    Query(params): Query<PeerParams>,
+) -> impl IntoResponse {
+    let peer = params.peer.unwrap_or_else(|| "user".to_string());
+    match load_snapshot(&state.root) {
+        Ok(snap) => match build_peer_representation(&state.root, &snap, &peer) {
+            Ok(rep) => (StatusCode::OK, Json(json!(rep))),
+            Err(e) => err_resp(e),
+        },
+        Err(e) => err_resp(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ReflectParams {
+    domain: Option<String>,
+    peer: Option<String>,
+    apply: Option<bool>,
+}
+
+async fn api_reflect(
+    State(state): State<AppState>,
+    Query(params): Query<ReflectParams>,
+) -> impl IntoResponse {
+    match load_snapshot(&state.root) {
+        Ok(snap) => match reflect_vault(
+            &state.root,
+            &snap,
+            params.domain.as_deref(),
+            params.peer.as_deref(),
+            params.apply.unwrap_or(false),
+        ) {
+            Ok(rep) => (StatusCode::OK, Json(json!(rep))),
+            Err(e) => err_resp(e),
+        },
         Err(e) => err_resp(e),
     }
 }
@@ -633,7 +693,7 @@ pub async fn serve(root: PathBuf, web_dir: Option<PathBuf>, port: u16) -> Result
             });
             let relevant_kind = !matches!(ev.kind, EventKind::Access(_));
             if relevant_ext && relevant_kind {
-                let _ = fs_tx.send(());
+                drop(fs_tx.send(()));
             }
         }
     })
@@ -652,10 +712,10 @@ pub async fn serve(root: PathBuf, web_dir: Option<PathBuf>, port: u16) -> Result
             let r = watch_root.clone();
             if let Ok(Ok((upd, _, rem))) = tokio::task::spawn_blocking(move || sync_vault(&r)).await {
                 if upd > 0 || rem > 0 {
-                    let _ = watch_tx.send((
+                    drop(watch_tx.send((
                         "brain-updated".to_string(),
                         json!({ "updated": upd, "removed": rem }).to_string(),
-                    ));
+                    )));
                 }
             }
         }
@@ -675,7 +735,9 @@ pub async fn serve(root: PathBuf, web_dir: Option<PathBuf>, port: u16) -> Result
         .route("/api/tasks", get(api_tasks))
         .route("/api/recap", get(api_recap))
         .route("/api/receipts", post(api_receipt_post))
-        .route("/api/feedback", post(api_feedback));
+        .route("/api/feedback", post(api_feedback))
+        .route("/api/peer", get(api_peer))
+        .route("/api/reflect", get(api_reflect).post(api_reflect));
 
     let app = if let Some(dir) = web_dir.filter(|d| d.exists()) {
         api_router.fallback_service(ServeDir::new(dir).append_index_html_on_directories(true))

@@ -180,10 +180,17 @@ fn collect_candidates(
             } else {
                 1.0
             };
+            let entity_hits = query_terms
+                .iter()
+                .filter(|t| node.entities.iter().any(|e| e.contains(t.as_str())))
+                .count() as f64;
+            let conf_mult = 0.70 + 0.30 * node.confidence;
 
             let score = ((role_priority(&node.role) * domain_bonus * (0.6 + 0.4 * node.freshness))
                 + boost * 0.45
-                + term_hits * 0.8)
+                + term_hits * 0.8
+                + entity_hits * 1.1)
+                * conf_mult
                 * node.feedback_score;
 
             let rendered = format_block(&node.path, &sec.heading, &node.updated, &scoped_text);
@@ -231,6 +238,30 @@ pub fn compile_context(
     let mut included_set: HashSet<String> = HashSet::new();
     let mut omitted_count = 0usize;
 
+    // Honcho-style active peer conclusions (when include_core is enabled & budget allows)
+    let mut conclusion_block = String::new();
+    if include_core && budget >= 500 {
+        if let Ok(conclusions) = crate::db::list_conclusions(&snapshot.root, Some("user")) {
+            let high_conf: Vec<_> = conclusions
+                .into_iter()
+                .filter(|c| c.confidence >= 0.75)
+                .take(5)
+                .collect();
+            if !high_conf.is_empty() {
+                let mut blk = String::from("### Peer Conclusions (`user`)\n");
+                for c in high_conf {
+                    blk.push_str(&format!("- [{} | {:.0}%] {}\n", c.category, c.confidence * 100.0, c.statement));
+                }
+                blk.push('\n');
+                let tok = estimate_tokens(&blk);
+                if used_tokens + tok <= (budget / 3).max(160) {
+                    used_tokens += tok;
+                    conclusion_block = blk;
+                }
+            }
+        }
+    }
+
     for cand in candidates {
         if used_tokens + cand.tokens <= budget {
             used_tokens += cand.tokens;
@@ -265,6 +296,9 @@ pub fn compile_context(
     packed.sort_by_key(|c| role_order(&c.role));
 
     let mut markdown = header;
+    if !conclusion_block.is_empty() {
+        markdown.push_str(&conclusion_block);
+    }
     for c in &packed {
         markdown.push_str(&c.rendered);
         markdown.push('\n');

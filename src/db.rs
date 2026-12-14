@@ -7,12 +7,18 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use walkdir::WalkDir;
 
-const IGNORE_DIRS: &[&str] = &[
+pub const IGNORE_DIRS: &[&str] = &[
     ".git",
     ".ohmybrain",
     ".obsidian",
+    ".trash",
     "node_modules",
     "target",
+    "dist",
+    "build",
+    "__pycache__",
+    "venv",
+    ".venv",
     ".claude",
     ".gemini",
 ];
@@ -90,6 +96,10 @@ pub fn open_db(root: &Path) -> Result<Connection, BrainError> {
             role TEXT NOT NULL,
             visibility TEXT NOT NULL,
             validity TEXT NOT NULL DEFAULT 'valid',
+            memory_type TEXT NOT NULL DEFAULT 'world',
+            confidence REAL NOT NULL DEFAULT 0.85,
+            entities TEXT NOT NULL DEFAULT '',
+            peer TEXT NOT NULL DEFAULT '',
             aliases TEXT NOT NULL DEFAULT '',
             updated TEXT NOT NULL,
             mtime_ms INTEGER NOT NULL,
@@ -134,10 +144,47 @@ pub fn open_db(root: &Path) -> Result<Connection, BrainError> {
             stale_count INTEGER NOT NULL DEFAULT 0,
             updated_at TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS entities (
+            entity TEXT NOT NULL,
+            node_id TEXT NOT NULL,
+            weight REAL NOT NULL DEFAULT 1.0,
+            PRIMARY KEY (entity, node_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_entities_entity ON entities(entity);
+
+        CREATE TABLE IF NOT EXISTS conclusions (
+            id TEXT PRIMARY KEY,
+            peer_id TEXT NOT NULL,
+            statement TEXT NOT NULL,
+            category TEXT NOT NULL DEFAULT 'preference',
+            confidence REAL NOT NULL DEFAULT 0.8,
+            evidence_refs TEXT NOT NULL DEFAULT '[]',
+            status TEXT NOT NULL DEFAULT 'active',
+            updated TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_conclusions_peer ON conclusions(peer_id);
+
+        CREATE TABLE IF NOT EXISTS embeddings (
+            node_id TEXT PRIMARY KEY,
+            model TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            vec_json TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS miner_state (
+            path TEXT PRIMARY KEY,
+            mtime_ms INTEGER NOT NULL,
+            size INTEGER NOT NULL
+        );
         ",
     )?;
     let _ = conn.execute("ALTER TABLE files ADD COLUMN validity TEXT NOT NULL DEFAULT 'valid'", []);
     let _ = conn.execute("ALTER TABLE files ADD COLUMN aliases TEXT NOT NULL DEFAULT ''", []);
+    let _ = conn.execute("ALTER TABLE files ADD COLUMN memory_type TEXT NOT NULL DEFAULT 'world'", []);
+    let _ = conn.execute("ALTER TABLE files ADD COLUMN confidence REAL NOT NULL DEFAULT 0.85", []);
+    let _ = conn.execute("ALTER TABLE files ADD COLUMN entities TEXT NOT NULL DEFAULT ''", []);
+    let _ = conn.execute("ALTER TABLE files ADD COLUMN peer TEXT NOT NULL DEFAULT ''", []);
     Ok(conn)
 }
 
@@ -244,20 +291,33 @@ pub fn sync_vault(root: &Path) -> Result<(usize, usize, usize), BrainError> {
                     .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string())
             });
         let words = body.split_whitespace().count();
-        let tags = fm.get_list("tags").join(" ");
+        let tags_list = fm.get_list("tags");
+        let tags = tags_list.join(" ");
         let fts_tags = if aliases_list.is_empty() {
             tags.clone()
         } else {
             format!("{} {}", tags, aliases_list.join(" "))
         };
+        let memory_type = infer_memory_type(&cls.role, &tags_list, &fm, &body);
+        let confidence = fm
+            .get_str("confidence")
+            .and_then(|s| s.parse::<f64>().ok())
+            .map(|c| c.clamp(0.05, 1.0))
+            .unwrap_or(if cls.role == "decisions" || cls.role == "principles" { 0.9 } else { 0.85 });
+        let peer = fm.get_str("peer").unwrap_or("").trim().to_lowercase();
+        let (_, plain_links) = extract_links(&raw);
+        let entities_list = extract_entities(&title, &body, &fm, &plain_links);
+        let entities_joined = entities_list.join(" | ");
 
         tx.execute(
-            "INSERT INTO files (id, path, sha256, title, cluster, layer, role, visibility, validity, aliases, updated, mtime_ms, words, tags, body)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            "INSERT INTO files (id, path, sha256, title, cluster, layer, role, visibility, validity, memory_type, confidence, entities, peer, aliases, updated, mtime_ms, words, tags, body)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
              ON CONFLICT(id) DO UPDATE SET
                 path=excluded.path, sha256=excluded.sha256, title=excluded.title,
                 cluster=excluded.cluster, layer=excluded.layer, role=excluded.role,
-                visibility=excluded.visibility, validity=excluded.validity, aliases=excluded.aliases,
+                visibility=excluded.visibility, validity=excluded.validity,
+                memory_type=excluded.memory_type, confidence=excluded.confidence,
+                entities=excluded.entities, peer=excluded.peer, aliases=excluded.aliases,
                 updated=excluded.updated, mtime_ms=excluded.mtime_ms,
                 words=excluded.words, tags=excluded.tags, body=excluded.body",
             params![
@@ -270,6 +330,10 @@ pub fn sync_vault(root: &Path) -> Result<(usize, usize, usize), BrainError> {
                 cls.role,
                 visibility,
                 validity,
+                memory_type,
+                confidence,
+                entities_joined,
+                peer,
                 aliases_joined,
                 updated,
                 mtime_ms as i64,
@@ -278,6 +342,16 @@ pub fn sync_vault(root: &Path) -> Result<(usize, usize, usize), BrainError> {
                 body
             ],
         )?;
+
+        tx.execute("DELETE FROM entities WHERE node_id = ?1", params![id])?;
+        if visibility != "private" && visibility != "untrusted" && validity != "rejected" {
+            for ent in &entities_list {
+                tx.execute(
+                    "INSERT OR REPLACE INTO entities (entity, node_id, weight) VALUES (?1, ?2, 1.0)",
+                    params![ent, id],
+                )?;
+            }
+        }
 
         tx.execute("DELETE FROM files_fts WHERE id = ?1", params![id])?;
         if visibility != "private" && visibility != "untrusted" && validity != "rejected" {
@@ -322,6 +396,7 @@ pub fn sync_vault(root: &Path) -> Result<(usize, usize, usize), BrainError> {
             let old_id = old_path.trim_end_matches(".md");
             tx.execute("DELETE FROM files WHERE path = ?1", params![old_path])?;
             tx.execute("DELETE FROM files_fts WHERE id = ?1", params![old_id])?;
+            tx.execute("DELETE FROM entities WHERE node_id = ?1", params![old_id])?;
             tx.execute("DELETE FROM tasks WHERE path = ?1", params![old_path])?;
             removed += 1;
         }
@@ -332,10 +407,10 @@ pub fn sync_vault(root: &Path) -> Result<(usize, usize, usize), BrainError> {
 }
 
 fn prettify_domain_name(domain_id: &str) -> String {
-    let cleaned = regex::Regex::new(r"^\d+-")
-        .unwrap()
-        .replace(domain_id, "")
-        .replace('-', " ");
+    let cleaned = match regex::Regex::new(r"^\d+-") {
+        Ok(re) => re.replace(domain_id, "").replace('-', " "),
+        Err(_) => domain_id.replace('-', " "),
+    };
     let mut words = Vec::new();
     for w in cleaned.split_whitespace() {
         let mut chars = w.chars();
@@ -385,7 +460,7 @@ pub fn load_snapshot(root: &Path) -> Result<BrainSnapshot, BrainError> {
     }
 
     let mut stmt = conn.prepare(
-        "SELECT id, path, sha256, title, cluster, layer, role, visibility, validity, aliases, updated, mtime_ms, words, tags, body FROM files",
+        "SELECT id, path, sha256, title, cluster, layer, role, visibility, validity, memory_type, confidence, entities, peer, aliases, updated, mtime_ms, words, tags, body FROM files",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok((
@@ -399,11 +474,15 @@ pub fn load_snapshot(root: &Path) -> Result<BrainSnapshot, BrainError> {
             r.get::<_, String>(7)?,
             r.get::<_, String>(8)?,
             r.get::<_, String>(9)?,
-            r.get::<_, String>(10)?,
-            r.get::<_, i64>(11)? as u64,
-            r.get::<_, i64>(12)? as usize,
+            r.get::<_, f64>(10)?,
+            r.get::<_, String>(11)?,
+            r.get::<_, String>(12)?,
             r.get::<_, String>(13)?,
             r.get::<_, String>(14)?,
+            r.get::<_, i64>(15)? as u64,
+            r.get::<_, i64>(16)? as usize,
+            r.get::<_, String>(17)?,
+            r.get::<_, String>(18)?,
         ))
     })?;
 
@@ -418,6 +497,10 @@ pub fn load_snapshot(root: &Path) -> Result<BrainSnapshot, BrainError> {
             role,
             visibility,
             validity,
+            memory_type,
+            base_confidence,
+            entities_str,
+            peer_str,
             aliases_str,
             updated,
             mtime_ms,
@@ -463,7 +546,25 @@ pub fn load_snapshot(root: &Path) -> Result<BrainSnapshot, BrainError> {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
+        let entities: Vec<String> = entities_str
+            .split('|')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let peer = if peer_str.trim().is_empty() {
+            None
+        } else {
+            Some(peer_str.trim().to_string())
+        };
         let feedback_score = fb_map.get(&id).copied().unwrap_or(1.0);
+        let mut confidence = base_confidence;
+        if dec_counts.hypothesis > 0 && dec_counts.active == 0 {
+            confidence = (confidence * 0.8).clamp(0.1, 1.0);
+        }
+        if validity == "rejected" || dec_counts.superseded > dec_counts.active {
+            confidence = (confidence * 0.5).clamp(0.05, 1.0);
+        }
+        confidence = (confidence * (0.85 + 0.15 * feedback_score.min(1.3))).clamp(0.05, 1.0);
 
         let node = Node {
             id: id.clone(),
@@ -475,6 +576,10 @@ pub fn load_snapshot(root: &Path) -> Result<BrainSnapshot, BrainError> {
             priority: fm.get_str("priority").map(|s| s.to_string()),
             visibility: visibility.clone(),
             validity,
+            memory_type,
+            confidence,
+            entities,
+            peer,
             aliases,
             feedback_score,
             updated: updated.clone(),
@@ -532,10 +637,11 @@ pub fn load_snapshot(root: &Path) -> Result<BrainSnapshot, BrainError> {
     fn edge_rank(kind: &str) -> u8 {
         match kind {
             "structure" => 1,
-            "synergy" => 2,
-            "provenance" => 3,
-            "wikilink" => 4,
-            "typed" => 5,
+            "entity" => 2,
+            "synergy" => 3,
+            "provenance" => 4,
+            "wikilink" => 5,
+            "typed" => 6,
             _ => 0,
         }
     }
@@ -626,6 +732,32 @@ pub fn load_snapshot(root: &Path) -> Result<BrainSnapshot, BrainError> {
                 if let Some(resolved) = lookup.get(&dom_state.to_lowercase()) {
                     add_edge(&id, resolved, "provenance", None);
                 }
+            }
+        }
+    }
+
+    // Entity-bridged graph edges (Mem0-style schema-less entity graph)
+    let mut entity_nodes: HashMap<String, Vec<String>> = HashMap::new();
+    for n in &nodes {
+        if n.visibility == "private" || n.visibility == "untrusted" || n.validity == "rejected" {
+            continue;
+        }
+        for ent in &n.entities {
+            entity_nodes.entry(ent.clone()).or_default().push(n.id.clone());
+        }
+    }
+    for (ent, nids) in entity_nodes {
+        if nids.len() < 2 || nids.len() > 8 {
+            continue;
+        }
+        let mut added_for_ent = 0usize;
+        for i in 0..nids.len() {
+            for j in (i + 1)..nids.len() {
+                if added_for_ent >= 12 {
+                    break;
+                }
+                add_edge(&nids[i], &nids[j], "entity", Some(ent.clone()));
+                added_for_ent += 1;
             }
         }
     }
@@ -900,7 +1032,7 @@ pub fn create_domain(
         },
     );
     let cfg_path = root.join("brain.config.json");
-    let _ = fs::write(cfg_path, serde_json::to_string_pretty(&cfg).unwrap_or_default());
+    fs::write(cfg_path, serde_json::to_string_pretty(&cfg).unwrap_or_default())?;
 
     let _ = sync_vault(root)?;
     Ok(DomainInfo {
@@ -1247,4 +1379,372 @@ fn replace_frontmatter_field(raw: &str, key: &str, val: &str) -> String {
         res.push('\n');
     }
     res
+}
+
+/// Mem0-style smart capture with deduplication & incremental merge (`auto` | `update` | `force`).
+pub fn capture_memory_smart(
+    root: &Path,
+    text: &str,
+    domain: Option<&str>,
+    title: Option<&str>,
+    tags: &[String],
+    memory_type: Option<&str>,
+    peer: Option<&str>,
+    dedupe_mode: Option<&str>,
+) -> Result<CaptureOutcome, BrainError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(BrainError::BadInput("capture text cannot be empty".into()));
+    }
+    let mode = dedupe_mode.unwrap_or("auto").trim().to_lowercase();
+    let dom = domain.unwrap_or("core").trim();
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+
+    let title_str = title
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            trimmed
+                .lines()
+                .next()
+                .unwrap_or("Capture")
+                .trim_start_matches('#')
+                .trim()
+                .chars()
+                .take(60)
+                .collect()
+        });
+
+    let fm_empty = Frontmatter::default();
+    let inferred_type = memory_type
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| matches!(s.as_str(), "world" | "experience" | "observation" | "belief"))
+        .unwrap_or_else(|| infer_memory_type("raw-capture", tags, &fm_empty, trimmed));
+    let (_, plain_links) = extract_links(trimmed);
+    let entities = extract_entities(&title_str, trimmed, &fm_empty, &plain_links);
+
+    if mode != "force" {
+        if let Ok(snap) = load_snapshot(root) {
+            let incoming_cmp = format!("{} {}", title_str, trimmed);
+            let mut best_match: Option<(&Node, f64)> = None;
+            for node in &snap.nodes {
+                if node.layer != "raw"
+                    || node.visibility == "private"
+                    || node.visibility == "untrusted"
+                    || node.validity == "rejected"
+                {
+                    continue;
+                }
+                let same_dom = dom.is_empty()
+                    || dom == "core"
+                    || dom == "all"
+                    || node.cluster == dom
+                    || node.domains.iter().any(|d| d == dom);
+                if !same_dom {
+                    continue;
+                }
+                let existing_body = snap
+                    .docs
+                    .get(&node.id)
+                    .map(|d| d.body.as_str())
+                    .unwrap_or(&node.excerpt);
+                let existing_cmp = format!("{} {}", node.title, existing_body);
+                let mut sim = 0.55 * jaccard_tokens(&incoming_cmp, &existing_cmp)
+                    + 0.45 * trigram_similarity(&incoming_cmp, &existing_cmp);
+                if normalize_text(&node.title) == normalize_text(&title_str) {
+                    sim = (sim + 0.20).min(1.0);
+                }
+                if sim >= 0.50 && best_match.map(|(_, s)| sim > s).unwrap_or(true) {
+                    best_match = Some((node, sim));
+                }
+            }
+
+            if let Some((matched, sim)) = best_match {
+                if sim >= 0.85 && mode != "update" {
+                    return Ok(CaptureOutcome {
+                        ok: true,
+                        action: "noop".to_string(),
+                        id: matched.id.clone(),
+                        path: matched.path.clone(),
+                        domain: dom.to_string(),
+                        title: matched.title.clone(),
+                        memory_type: matched.memory_type.clone(),
+                        entities: matched.entities.clone(),
+                        merged_into: Some(matched.path.clone()),
+                    });
+                }
+                // Merge as an update section into the existing note
+                let (full_existing, clean_rel) = safe_resolve_path(root, &matched.path)?;
+                let mut prev = fs::read_to_string(&full_existing)?;
+                if !prev.ends_with('\n') {
+                    prev.push('\n');
+                }
+                prev.push_str(&format!("\n## Update ({})\n\n{}\n", today, trimmed));
+                prev = replace_frontmatter_field(&prev, "updated", &today);
+                fs::write(&full_existing, prev)?;
+                let _ = sync_vault(root)?;
+                return Ok(CaptureOutcome {
+                    ok: true,
+                    action: "updated".to_string(),
+                    id: matched.id.clone(),
+                    path: clean_rel.clone(),
+                    domain: dom.to_string(),
+                    title: matched.title.clone(),
+                    memory_type: inferred_type,
+                    entities,
+                    merged_into: Some(clean_rel),
+                });
+            }
+        }
+    }
+
+    let slug: String = normalize_text(&title_str)
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    let slug = if slug.is_empty() {
+        format!("capture-{}", Utc::now().timestamp())
+    } else {
+        slug.chars().take(48).collect()
+    };
+
+    let rel = format!("raw/captures/{}-{}.md", today, slug);
+    let (full, clean_rel) = safe_resolve_path(root, &rel)?;
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut domains_yaml = String::new();
+    if !dom.is_empty() && dom != "core" && dom != "all" {
+        domains_yaml = format!("domains: [{}]\n", dom);
+    }
+    let tags_yaml = if tags.is_empty() {
+        String::new()
+    } else {
+        format!("tags: [{}]\n", tags.join(", "))
+    };
+    let peer_yaml = peer
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .map(|p| format!("peer: {}\n", p))
+        .unwrap_or_default();
+    let entities_yaml = if entities.is_empty() {
+        String::new()
+    } else {
+        format!("entities: [{}]\n", entities.iter().take(12).cloned().collect::<Vec<_>>().join(", "))
+    };
+
+    let md = format!(
+        "---\ntitle: \"{}\"\nupdated: {}\nrole: raw-capture\nmemory_type: {}\nconfidence: 0.85\n{}{}{}{}\n---\n\n# {}\n\n{}\n",
+        title_str.replace('"', "'"),
+        today,
+        inferred_type,
+        domains_yaml,
+        tags_yaml,
+        peer_yaml,
+        entities_yaml,
+        title_str,
+        trimmed
+    );
+    fs::write(&full, md)?;
+
+    // Append to log.md
+    let log_path = root.join("log.md");
+    let log_line = format!("- **{}** · `{}` · {}\n", today, clean_rel, title_str);
+    if log_path.exists() {
+        let mut prev = fs::read_to_string(&log_path)?;
+        if !prev.ends_with('\n') {
+            prev.push('\n');
+        }
+        prev.push_str(&log_line);
+        fs::write(&log_path, prev)?;
+    } else {
+        fs::write(&log_path, format!("# Brain Log\n\n{}", log_line))?;
+    }
+
+    let _ = sync_vault(root)?;
+    let id = clean_rel.trim_end_matches(".md").to_string();
+    Ok(CaptureOutcome {
+        ok: true,
+        action: "added".to_string(),
+        id,
+        path: clean_rel,
+        domain: dom.to_string(),
+        title: title_str,
+        memory_type: inferred_type,
+        entities,
+        merged_into: None,
+    })
+}
+
+pub fn upsert_conclusion(
+    root: &Path,
+    peer_id: &str,
+    statement: &str,
+    category: &str,
+    confidence: f64,
+    evidence_refs: &[String],
+) -> Result<ConclusionItem, BrainError> {
+    let conn = open_db(root)?;
+    let peer = if peer_id.trim().is_empty() { "user" } else { peer_id.trim() }.to_lowercase();
+    let stmt_clean = statement.trim();
+    if stmt_clean.is_empty() {
+        return Err(BrainError::BadInput("conclusion statement cannot be empty".into()));
+    }
+    let id_input = format!("{}::{}", peer, normalize_text(stmt_clean));
+    let id = sha256_hex(&id_input).chars().take(16).collect::<String>();
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let refs_json = serde_json::to_string(evidence_refs).unwrap_or_else(|_| "[]".to_string());
+    let conf = confidence.clamp(0.05, 1.0);
+
+    conn.execute(
+        "INSERT INTO conclusions (id, peer_id, statement, category, confidence, evidence_refs, status, updated)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7)
+         ON CONFLICT(id) DO UPDATE SET
+            statement=excluded.statement,
+            category=excluded.category,
+            confidence=MAX(conclusions.confidence, excluded.confidence),
+            evidence_refs=excluded.evidence_refs,
+            updated=excluded.updated",
+        params![id, peer, stmt_clean, category, conf, refs_json, today],
+    )?;
+
+    Ok(ConclusionItem {
+        id,
+        peer_id: peer,
+        statement: stmt_clean.to_string(),
+        category: category.to_string(),
+        confidence: conf,
+        evidence_refs: evidence_refs.to_vec(),
+        status: "active".to_string(),
+        updated: today,
+    })
+}
+
+pub fn list_conclusions(root: &Path, peer_id: Option<&str>) -> Result<Vec<ConclusionItem>, BrainError> {
+    let conn = open_db(root)?;
+    let mut out = Vec::new();
+    let sql = if peer_id.is_some() {
+        "SELECT id, peer_id, statement, category, confidence, evidence_refs, status, updated
+         FROM conclusions WHERE peer_id = ?1 AND status = 'active'
+         ORDER BY confidence DESC, updated DESC"
+    } else {
+        "SELECT id, peer_id, statement, category, confidence, evidence_refs, status, updated
+         FROM conclusions WHERE status = 'active'
+         ORDER BY confidence DESC, updated DESC"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ConclusionItem> {
+        let refs_str: String = r.get(5)?;
+        let refs: Vec<String> = serde_json::from_str(&refs_str).unwrap_or_default();
+        Ok(ConclusionItem {
+            id: r.get(0)?,
+            peer_id: r.get(1)?,
+            statement: r.get(2)?,
+            category: r.get(3)?,
+            confidence: r.get(4)?,
+            evidence_refs: refs,
+            status: r.get(6)?,
+            updated: r.get(7)?,
+        })
+    };
+
+    if let Some(p) = peer_id {
+        let rows = stmt.query_map(params![p.trim().to_lowercase()], map_row)?;
+        for r in rows {
+            out.push(r?);
+        }
+    } else {
+        let rows = stmt.query_map([], map_row)?;
+        for r in rows {
+            out.push(r?);
+        }
+    }
+    Ok(out)
+}
+
+pub fn build_peer_representation(
+    root: &Path,
+    snapshot: &BrainSnapshot,
+    peer_id: &str,
+) -> Result<PeerRepresentation, BrainError> {
+    let peer_norm = if peer_id.trim().is_empty() { "user" } else { peer_id.trim() }.to_lowercase();
+    let mut conclusions = list_conclusions(root, Some(&peer_norm))?;
+
+    // Also derive live conclusions from core/profile.md and core/principles.md if peer is "user"
+    if peer_norm == "user" {
+        for node in &snapshot.nodes {
+            if node.visibility == "private" || node.visibility == "untrusted" {
+                continue;
+            }
+            if node.role == "profile" || node.role == "principles" {
+                if let Some(doc) = snapshot.docs.get(&node.id) {
+                    for line in doc.body.lines() {
+                        let t = line.trim();
+                        if t.starts_with("- ") && t.len() > 8 && t.len() < 220 {
+                            let clean = t.trim_start_matches("- ").trim();
+                            if !clean.starts_with('[') || clean.starts_with("[ACTIVE]") {
+                                let cat = if node.role == "profile" { "preference" } else { "constraint" };
+                                if !conclusions.iter().any(|c| c.statement == clean) {
+                                    conclusions.push(ConclusionItem {
+                                        id: sha256_hex(clean).chars().take(12).collect(),
+                                        peer_id: peer_norm.clone(),
+                                        statement: clean.to_string(),
+                                        category: cat.to_string(),
+                                        confidence: 0.92,
+                                        evidence_refs: vec![node.path.clone()],
+                                        status: "active".to_string(),
+                                        updated: node.updated.clone(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut recent_experiences = Vec::new();
+    let mut domain_set = HashSet::new();
+    for node in &snapshot.nodes {
+        if node.visibility == "private" || node.visibility == "untrusted" || node.validity == "rejected" {
+            continue;
+        }
+        let matches_peer = node.peer.as_deref() == Some(peer_norm.as_str())
+            || node.entities.iter().any(|e| e == &peer_norm)
+            || (peer_norm == "user" && node.memory_type == "experience");
+        if matches_peer {
+            if node.memory_type == "experience" && recent_experiences.len() < 10 {
+                recent_experiences.push(format!("{} ({})", node.path, node.updated));
+            }
+            if !node.cluster.is_empty() && node.cluster != "raw" && node.cluster != "core" {
+                domain_set.insert(node.cluster.clone());
+            }
+        }
+    }
+    let mut domains: Vec<String> = domain_set.into_iter().collect();
+    domains.sort();
+    conclusions.truncate(20);
+
+    let summary = format!(
+        "Peer '{}' · {} active conclusions · {} recent experiences · {} domains",
+        peer_norm,
+        conclusions.len(),
+        recent_experiences.len(),
+        domains.len()
+    );
+
+    Ok(PeerRepresentation {
+        peer_id: peer_norm,
+        summary,
+        conclusions,
+        recent_experiences,
+        domains,
+        contradiction_alerts: Vec::new(),
+    })
 }

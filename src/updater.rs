@@ -160,13 +160,13 @@ pub fn maybe_notify_update(root: &Path) {
     }
 
     if let Ok((tag, url, _)) = check_latest_release(None) {
-        let _ = fs::create_dir_all(root.join(".ohmybrain"));
+        drop(fs::create_dir_all(root.join(".ohmybrain")));
         let cache = UpdateCache {
             checked_at: now,
             latest_version: tag.clone(),
             release_url: url,
         };
-        let _ = fs::write(&cache_path, serde_json::to_string(&cache).unwrap_or_default());
+        drop(fs::write(&cache_path, serde_json::to_string(&cache).unwrap_or_default()));
         if is_newer(&tag, env!("CARGO_PKG_VERSION")) {
             eprintln!(
                 "Update available: {} -> {} (run `ohmybrain update`)",
@@ -230,7 +230,7 @@ pub fn run_update(check_only: bool, repo: Option<&str>) -> Result<(), String> {
         let bytes = fs::read(&tmp_bin).map_err(|e| e.to_string())?;
         let actual_hex = hex::encode(Sha256::digest(&bytes));
         if expected_hex != actual_hex {
-            let _ = fs::remove_dir_all(&tmp_dir);
+            drop(fs::remove_dir_all(&tmp_dir));
             return Err(format!(
                 "SHA-256 verification failed: expected {}, got {}",
                 expected_hex, actual_hex
@@ -250,20 +250,20 @@ pub fn run_update(check_only: bool, repo: Option<&str>) -> Result<(), String> {
     let exe_path: PathBuf = std::env::current_exe().map_err(|e| e.to_string())?;
     let backup_path = exe_path.with_extension("bak");
     if backup_path.exists() {
-        let _ = fs::remove_file(&backup_path);
+        drop(fs::remove_file(&backup_path));
     }
 
     fs::rename(&exe_path, &backup_path)
         .map_err(|e| format!("Failed to stage backup of {}: {}", exe_path.display(), e))?;
 
     if let Err(e) = fs::copy(&tmp_bin, &exe_path) {
-        let _ = fs::rename(&backup_path, &exe_path);
-        let _ = fs::remove_dir_all(&tmp_dir);
+        drop(fs::rename(&backup_path, &exe_path));
+        drop(fs::remove_dir_all(&tmp_dir));
         return Err(format!("Failed to install new binary: {}", e));
     }
 
-    let _ = fs::remove_file(&backup_path);
-    let _ = fs::remove_dir_all(&tmp_dir);
+    drop(fs::remove_file(&backup_path));
+    drop(fs::remove_dir_all(&tmp_dir));
     println!("Updated ohmybrain to {} at {}", tag, exe_path.display());
     Ok(())
 }

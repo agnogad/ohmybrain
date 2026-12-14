@@ -48,6 +48,11 @@ pub struct Node {
     pub priority: Option<String>,
     pub visibility: String,
     pub validity: String,
+    pub memory_type: String,
+    pub confidence: f64,
+    pub entities: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
     pub aliases: Vec<String>,
     pub feedback_score: f64,
     pub updated: String,
@@ -190,6 +195,9 @@ pub struct SearchHit {
     pub role: String,
     pub updated: String,
     pub freshness_pct: u64,
+    pub memory_type: String,
+    pub confidence: f64,
+    pub entities: Vec<String>,
     pub score: f64,
     pub bm25: f64,
     pub graph_boost: f64,
@@ -201,11 +209,25 @@ pub struct SearchHit {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SinceTopItem {
+    pub id: String,
+    pub path: String,
+    pub title: String,
+    pub updated: String,
+    pub cluster: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SearchResult {
     pub query: String,
     pub terms: Vec<String>,
     pub elapsed_ms: f64,
+    pub total_candidates: usize,
+    pub omitted_count: usize,
+    pub sort: String,
     pub hits: Vec<SearchHit>,
+    pub since_top: Vec<SinceTopItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -305,4 +327,85 @@ pub struct ReceiptItem {
     pub summary: String,
     pub refs: Vec<String>,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SearchOptions<'a> {
+    pub domain: Option<&'a str>,
+    pub limit: usize,
+    pub since: Option<&'a str>,
+    pub until: Option<&'a str>,
+    pub memory_type: Option<&'a str>,
+    pub peer: Option<&'a str>,
+    pub sort: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureOutcome {
+    pub ok: bool,
+    pub action: String,
+    pub id: String,
+    pub path: String,
+    pub domain: String,
+    pub title: String,
+    pub memory_type: String,
+    pub entities: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merged_into: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConclusionItem {
+    pub id: String,
+    pub peer_id: String,
+    pub statement: String,
+    pub category: String,
+    pub confidence: f64,
+    pub evidence_refs: Vec<String>,
+    pub status: String,
+    pub updated: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContradictionAlert {
+    pub domain: String,
+    pub node_a: String,
+    pub node_b: String,
+    pub shared_entities: Vec<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerRepresentation {
+    pub peer_id: String,
+    pub summary: String,
+    pub conclusions: Vec<ConclusionItem>,
+    pub recent_experiences: Vec<String>,
+    pub domains: Vec<String>,
+    pub contradiction_alerts: Vec<ContradictionAlert>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReflectCluster {
+    pub domain: String,
+    pub anchor_entity: String,
+    pub node_paths: Vec<String>,
+    pub node_titles: Vec<String>,
+    pub shared_entities: Vec<String>,
+    pub draft_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReflectReport {
+    pub clusters_found: usize,
+    pub drafts_written: usize,
+    pub conclusions_synthesized: usize,
+    pub contradictions: Vec<ContradictionAlert>,
+    pub clusters: Vec<ReflectCluster>,
 }

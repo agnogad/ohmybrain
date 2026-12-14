@@ -229,6 +229,29 @@ pub fn lint_brain(snapshot: &BrainSnapshot) -> LintReport {
         }
     }
 
+    // 7. Low-confidence stale beliefs
+    for node in &snapshot.nodes {
+        if node.visibility == "private" || node.visibility == "untrusted" || node.validity == "rejected" {
+            continue;
+        }
+        if node.memory_type == "belief" && node.confidence < 0.55 && node.age_days > stale_days as f64 {
+            push_issue(LintIssue {
+                id: format!("low-conf-{}", node.id),
+                severity: "info".into(),
+                kind: "low_confidence_belief".into(),
+                node_id: node.id.clone(),
+                path: node.path.clone(),
+                title: node.title.clone(),
+                target: None,
+                message: if is_tr {
+                    format!("Düşük güvenli ({:.0}%) ve bayat inanç/karar notu", node.confidence * 100.0)
+                } else {
+                    format!("Low-confidence ({:.0}%) stale belief note", node.confidence * 100.0)
+                },
+            });
+        }
+    }
+
     let errors = issues.iter().filter(|i| i.severity == "error").count();
     let warnings = issues.iter().filter(|i| i.severity == "warn").count();
     let infos = issues.iter().filter(|i| i.severity == "info").count();

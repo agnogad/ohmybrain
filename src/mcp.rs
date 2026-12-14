@@ -1,11 +1,13 @@
 use crate::compiler::{compile_context, compile_context_index, read_section};
 use crate::db::{
-    capture_memory, create_task, list_recap, load_snapshot, note_edit, record_feedback,
-    submit_receipt, update_task,
+    build_peer_representation, capture_memory_smart, create_task, list_recap, load_snapshot,
+    note_edit, record_feedback, submit_receipt, update_task, upsert_conclusion,
 };
 use crate::lint::lint_brain;
-use crate::ops::{audit_vault, compact_vault, dream_vault};
-use crate::search::hybrid_search;
+use crate::miner::mine_sessions;
+use crate::model::SearchOptions;
+use crate::ops::{audit_vault, compact_vault, dream_vault, handoff_vault, reflect_vault};
+use crate::search::hybrid_search_with_opts;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::net::TcpStream;
@@ -15,17 +17,20 @@ use std::time::Duration;
 fn fire_synapse(port: u16, payload: Value) {
     let body = payload.to_string();
     std::thread::spawn(move || {
-        if let Ok(mut stream) =
-            TcpStream::connect_timeout(&format!("127.0.0.1:{}", port).parse().unwrap(), Duration::from_millis(160))
-        {
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(160)));
-            let req = format!(
-                "POST /api/synapse HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                port,
-                body.len(),
-                body
-            );
-            let _ = stream.write_all(req.as_bytes());
+        if let Ok(addr) = format!("127.0.0.1:{}", port).parse::<std::net::SocketAddr>() {
+            if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(160)) {
+                if stream.set_write_timeout(Some(Duration::from_millis(160))).is_ok() {
+                    let req = format!(
+                        "POST /api/synapse HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        port,
+                        body.len(),
+                        body
+                    );
+                    if let Err(e) = stream.write_all(req.as_bytes()) {
+                        drop(e);
+                    }
+                }
+            }
         }
     });
 }
@@ -34,13 +39,18 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "brain_search",
-            "description": "Hybrid local search (Okapi BM25 + 1-hop graph expansion + freshness weighting) across the Second Brain. Automatically excludes private/untrusted notes.",
+            "description": "Multi-signal hybrid local search (BM25 + char-trigram fuzzy + 2-hop entity/wikilink graph + RRF + temporal & memory-type filtering). Excludes private/untrusted/rejected notes.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Search query (Turkish & English supported)." },
+                    "query": { "type": "string", "description": "Search query (Turkish & English supported, incl. temporal hints like 'last 7 days' or 'bugun')." },
                     "domain": { "type": "string", "description": "Optional domain slug filter or 'all'." },
-                    "limit": { "type": "number", "description": "Max hits (default 8, max 20)." }
+                    "limit": { "type": "number", "description": "Max hits (default 8, max 20)." },
+                    "since": { "type": "string", "description": "Optional start date YYYY-MM-DD." },
+                    "until": { "type": "string", "description": "Optional end date YYYY-MM-DD." },
+                    "memoryType": { "type": "string", "enum": ["world", "experience", "observation", "belief", "all"], "description": "Optional Hindsight memory type filter." },
+                    "peer": { "type": "string", "description": "Optional peer filter (e.g. 'user', 'agent:claude')." },
+                    "sort": { "type": "string", "enum": ["relevance", "recent", "oldest"], "description": "Sort order: 'relevance' (default, also returns sinceTop), 'recent', or 'oldest' (chronological)." }
                 },
                 "required": ["query"]
             }
@@ -74,14 +84,17 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "brain_capture",
-            "description": "Capture an immutable raw thought/finding into raw/captures/ and append to log.md.",
+            "description": "Smart capture into raw/captures/ with Mem0-style deduplication/merge (auto|update|force), Hindsight memory_type, and automatic entity extraction.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "text": { "type": "string", "description": "Markdown body to capture." },
                     "domain": { "type": "string", "description": "Optional domain slug." },
                     "title": { "type": "string", "description": "Optional title." },
-                    "tags": { "type": "array", "items": { "type": "string" } }
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "memoryType": { "type": "string", "enum": ["world", "experience", "observation", "belief"], "description": "Optional memory type (auto-inferred if omitted)." },
+                    "peer": { "type": "string", "description": "Optional peer identifier (e.g. 'user')." },
+                    "dedupe": { "type": "string", "enum": ["auto", "update", "force"], "description": "Deduplication mode: 'auto' (noop/merge/add, default), 'update' (merge if >=0.60), 'force' (always new file)." }
                 },
                 "required": ["text"]
             }
@@ -192,6 +205,58 @@ fn tool_definitions() -> Value {
                     "apply": { "type": "boolean", "description": "Write synthesis draft files (default false)." }
                 }
             }
+        },
+        {
+            "name": "brain_peer",
+            "description": "Honcho-style peer representation: get evolving conclusions, preferences, and experiences for a peer ('user', 'agent:...'), or record a new conclusion.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "peer": { "type": "string", "description": "Peer ID (default 'user')." },
+                    "addConclusion": { "type": "string", "description": "Optional new conclusion statement to record for this peer." },
+                    "category": { "type": "string", "enum": ["preference", "style", "goal", "constraint", "expertise", "belief"], "description": "Conclusion category (default 'preference')." },
+                    "confidence": { "type": "number", "description": "Confidence 0.05-1.0 (default 0.85)." },
+                    "evidenceRefs": { "type": "array", "items": { "type": "string" }, "description": "Supporting vault paths." }
+                }
+            }
+        },
+        {
+            "name": "brain_reflect",
+            "description": "Hindsight + Honcho reflection: cluster captures by shared entities, detect potential contradictions, and synthesize peer conclusions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "domain": { "type": "string", "description": "Optional domain filter." },
+                    "peer": { "type": "string", "description": "Target peer for conclusion synthesis (default 'user')." },
+                    "apply": { "type": "boolean", "description": "Persist synthesized conclusions and observation drafts (default false)." }
+                }
+            }
+        },
+        {
+            "name": "brain_mine",
+            "description": "Incrementally mine local AI coding sessions (Claude Code, Codex, Gemini CLI) for recurring user habits, corrections, and preferences (redacting secrets; separating habits from one-off chores).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "minSessions": { "type": "number", "description": "Distinct sessions required to promote a habit (default 2)." },
+                    "full": { "type": "boolean", "description": "Ignore incremental state and rescan all session files (default false)." },
+                    "apply": { "type": "boolean", "description": "Persist discovered habits as peer='user' conclusions (default false)." }
+                }
+            }
+        },
+        {
+            "name": "brain_handoff",
+            "description": "Compile a crisp cross-agent session handoff packet (domain state, open tasks, recent receipts, user preferences, and optional notes) for switching agents (e.g. Claude Code -> Codex).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "targetAgent": { "type": "string", "description": "Target agent name (e.g. 'codex', 'claude', 'antigravity')." },
+                    "domain": { "type": "string", "description": "Optional domain slug." },
+                    "notes": { "type": "string", "description": "Optional handoff notes or next steps." },
+                    "maxTokens": { "type": "number", "description": "Token budget (400-4000, default 1400)." },
+                    "save": { "type": "boolean", "description": "Persist to core/handoff.md and log a receipt (default false)." }
+                }
+            }
         }
     ])
 }
@@ -202,8 +267,22 @@ fn handle_tool_call(root: &Path, viewer_port: u16, name: &str, args: &Value) -> 
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
             let domain = args.get("domain").and_then(|v| v.as_str());
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(8).min(20) as usize;
+            let since = args.get("since").and_then(|v| v.as_str());
+            let until = args.get("until").and_then(|v| v.as_str());
+            let memory_type = args.get("memoryType").and_then(|v| v.as_str());
+            let peer = args.get("peer").and_then(|v| v.as_str());
+            let sort = args.get("sort").and_then(|v| v.as_str());
             let snap = load_snapshot(root).map_err(|e| e.to_string())?;
-            let res = hybrid_search(&snap, query, domain, limit);
+            let opts = SearchOptions {
+                domain,
+                limit,
+                since,
+                until,
+                memory_type,
+                peer,
+                sort,
+            };
+            let res = hybrid_search_with_opts(&snap, query, &opts);
             let node_ids: Vec<String> = res.hits.iter().take(6).map(|h| h.id.clone()).collect();
             fire_synapse(
                 viewer_port,
@@ -266,24 +345,27 @@ fn handle_tool_call(root: &Path, viewer_port: u16, name: &str, args: &Value) -> 
             let text = args.get("text").and_then(|v| v.as_str()).unwrap_or("");
             let domain = args.get("domain").and_then(|v| v.as_str());
             let title = args.get("title").and_then(|v| v.as_str());
+            let memory_type = args.get("memoryType").and_then(|v| v.as_str());
+            let peer = args.get("peer").and_then(|v| v.as_str());
+            let dedupe = args.get("dedupe").and_then(|v| v.as_str());
             let tags: Vec<String> = args
                 .get("tags")
                 .and_then(|v| v.as_array())
                 .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
                 .unwrap_or_default();
-            let (id, rel, dom, t) =
-                capture_memory(root, text, domain, title, &tags).map_err(|e| e.to_string())?;
+            let outcome = capture_memory_smart(root, text, domain, title, &tags, memory_type, peer, dedupe)
+                .map_err(|e| e.to_string())?;
             fire_synapse(
                 viewer_port,
                 json!({
                     "source": "mcp",
                     "action": "capture",
-                    "domain": dom,
-                    "nodeIds": [id],
-                    "summary": format!("MCP capture → {}", t)
+                    "domain": outcome.domain,
+                    "nodeIds": [outcome.id],
+                    "summary": format!("MCP capture ({}) → {}", outcome.action, outcome.title)
                 }),
             );
-            Ok(json!({ "ok": true, "id": id, "path": rel, "domain": dom, "title": t }).to_string())
+            Ok(serde_json::to_string_pretty(&outcome).unwrap_or_default())
         }
         "brain_lint" => {
             let snap = load_snapshot(root).map_err(|e| e.to_string())?;
@@ -395,6 +477,50 @@ fn handle_tool_call(root: &Path, viewer_port: u16, name: &str, args: &Value) -> 
             let res = dream_vault(root, &snap, min_cluster, apply).map_err(|e| e.to_string())?;
             Ok(serde_json::to_string_pretty(&res).unwrap_or_default())
         }
+        "brain_peer" => {
+            let peer = args.get("peer").and_then(|v| v.as_str()).unwrap_or("user");
+            if let Some(stmt) = args.get("addConclusion").and_then(|v| v.as_str()) {
+                let cat = args.get("category").and_then(|v| v.as_str()).unwrap_or("preference");
+                let conf = args.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.85);
+                let refs: Vec<String> = args
+                    .get("evidenceRefs")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                let item = upsert_conclusion(root, peer, stmt, cat, conf, &refs)
+                    .map_err(|e| e.to_string())?;
+                return Ok(serde_json::to_string_pretty(&item).unwrap_or_default());
+            }
+            let snap = load_snapshot(root).map_err(|e| e.to_string())?;
+            let rep = build_peer_representation(root, &snap, peer).map_err(|e| e.to_string())?;
+            Ok(serde_json::to_string_pretty(&rep).unwrap_or_default())
+        }
+        "brain_reflect" => {
+            let domain = args.get("domain").and_then(|v| v.as_str());
+            let peer = args.get("peer").and_then(|v| v.as_str());
+            let apply = args.get("apply").and_then(|v| v.as_bool()).unwrap_or(false);
+            let snap = load_snapshot(root).map_err(|e| e.to_string())?;
+            let rep = reflect_vault(root, &snap, domain, peer, apply).map_err(|e| e.to_string())?;
+            Ok(serde_json::to_string_pretty(&rep).unwrap_or_default())
+        }
+        "brain_mine" => {
+            let min_sessions = args.get("minSessions").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
+            let full = args.get("full").and_then(|v| v.as_bool()).unwrap_or(false);
+            let apply = args.get("apply").and_then(|v| v.as_bool()).unwrap_or(false);
+            let rep = mine_sessions(root, &[], min_sessions, full, apply).map_err(|e| e.to_string())?;
+            Ok(serde_json::to_string_pretty(&rep).unwrap_or_default())
+        }
+        "brain_handoff" => {
+            let target_agent = args.get("targetAgent").and_then(|v| v.as_str());
+            let domain = args.get("domain").and_then(|v| v.as_str());
+            let notes = args.get("notes").and_then(|v| v.as_str());
+            let max_tokens = args.get("maxTokens").and_then(|v| v.as_u64()).unwrap_or(1400) as usize;
+            let save = args.get("save").and_then(|v| v.as_bool()).unwrap_or(false);
+            let snap = load_snapshot(root).map_err(|e| e.to_string())?;
+            let pkt = handoff_vault(root, &snap, target_agent, domain, notes, max_tokens, save)
+                .map_err(|e| e.to_string())?;
+            Ok(serde_json::to_string_pretty(&pkt).unwrap_or_default())
+        }
         _ => Err(format!("Unknown tool: {}", name)),
     }
 }
@@ -415,11 +541,10 @@ pub fn run_mcp_stdio(root: &Path, viewer_port: u16) -> io::Result<()> {
         let id = req.get("id").cloned();
         let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
 
-        if id.is_none() {
+        let Some(id_val) = id else {
             // Notification (e.g. notifications/initialized)
             continue;
-        }
-        let id_val = id.unwrap();
+        };
 
         let response = match method {
             "initialize" => json!({

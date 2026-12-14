@@ -1,13 +1,20 @@
-use crate::db::{list_recap, open_db, sync_vault, BrainError};
+use crate::compiler::compile_context;
+use crate::db::{
+    list_conclusions, list_recap, list_tasks, open_db, submit_receipt, sync_vault,
+    upsert_conclusion, BrainError, IGNORE_DIRS,
+};
 use crate::lint::lint_brain;
-use crate::model::BrainSnapshot;
-use crate::parser::tokenize;
+use crate::model::{
+    BrainSnapshot, ContradictionAlert, ReflectCluster, ReflectReport,
+};
+use crate::parser::{sha256_hex, tokenize};
 use crate::setup::home_dir;
 use chrono::Utc;
 use serde::Serialize;
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use walkdir::WalkDir;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -407,5 +414,451 @@ pub fn dream_vault(
         clusters_found: clusters.len(),
         drafts_written,
         clusters,
+    })
+}
+
+/// Hindsight + Honcho reflection pass: entity-based clustering, contradiction detection,
+/// and peer conclusion synthesis.
+pub fn reflect_vault(
+    root: &Path,
+    snapshot: &BrainSnapshot,
+    domain: Option<&str>,
+    peer: Option<&str>,
+    apply: bool,
+) -> Result<ReflectReport, BrainError> {
+    use std::collections::HashMap;
+
+    let domain_filter = domain.filter(|d| !d.is_empty() && *d != "all");
+    let target_peer = peer.unwrap_or("user").trim().to_lowercase();
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+
+    let eligible: Vec<&crate::model::Node> = snapshot
+        .nodes
+        .iter()
+        .filter(|n| {
+            n.visibility != "private"
+                && n.visibility != "untrusted"
+                && n.validity != "rejected"
+        })
+        .filter(|n| {
+            if let Some(df) = domain_filter {
+                n.cluster == df || n.domains.iter().any(|d| d == df)
+            } else {
+                true
+            }
+        })
+        .collect();
+
+    // 1. Entity-based clustering across raw captures
+    let mut by_entity: HashMap<(String, String), Vec<&crate::model::Node>> = HashMap::new();
+    for n in &eligible {
+        if n.layer != "raw" || n.path.contains("/dream-") || n.path.contains("/reflect-") {
+            continue;
+        }
+        let dom = n.domains.first().cloned().unwrap_or_else(|| "general".to_string());
+        for ent in &n.entities {
+            by_entity.entry((dom.clone(), ent.clone())).or_default().push(n);
+        }
+    }
+
+    let mut ent_keys: Vec<(String, String)> = by_entity
+        .iter()
+        .filter(|(_, v)| v.len() >= 2)
+        .map(|(k, _)| k.clone())
+        .collect();
+    ent_keys.sort();
+
+    let mut clusters = Vec::new();
+    let mut drafts_written = 0usize;
+    let mut seen_cluster_sigs: HashSet<String> = HashSet::new();
+
+    for (dom, ent) in ent_keys {
+        let nodes = &by_entity[&(dom.clone(), ent.clone())];
+        let mut paths: Vec<String> = nodes.iter().map(|n| n.path.clone()).collect();
+        paths.sort();
+        let sig = paths.join("|");
+        if !seen_cluster_sigs.insert(sig) {
+            continue;
+        }
+
+        let titles: Vec<String> = nodes.iter().map(|n| n.title.clone()).collect();
+        let mut ent_freq: HashMap<String, usize> = HashMap::new();
+        for n in nodes {
+            for e in &n.entities {
+                *ent_freq.entry(e.clone()).or_insert(0) += 1;
+            }
+        }
+        let mut shared_entities: Vec<(String, usize)> =
+            ent_freq.into_iter().filter(|(_, c)| *c >= 2).collect();
+        shared_entities.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let shared_list: Vec<String> = shared_entities.into_iter().take(6).map(|(e, _)| e).collect();
+
+        let mut draft_path = None;
+        if apply {
+            let safe_ent: String = ent
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+                .collect();
+            let rel = format!("raw/captures/reflect-{}-{}.md", safe_ent, today);
+            let full = root.join(&rel);
+            if !full.exists() {
+                if let Some(parent) = full.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut md = format!(
+                    "---\ntitle: \"Reflect Observation · {} ({})\"\nupdated: {}\nrole: raw-capture\nmemory_type: observation\nconfidence: 0.88\ndomains: [{}]\ntags: [reflect, observation]\nentities: [{}]\n---\n\n## Synthesized Entity Cluster: `{}`\n",
+                    ent,
+                    dom,
+                    today,
+                    dom,
+                    shared_list.join(", "),
+                    ent
+                );
+                for n in nodes {
+                    let link_target = n.path.trim_end_matches(".md");
+                    md.push_str(&format!("- [[{}]] — {} ({})\n", link_target, n.title, n.memory_type));
+                }
+                fs::write(&full, md)?;
+                drafts_written += 1;
+                draft_path = Some(rel);
+            }
+        }
+
+        clusters.push(ReflectCluster {
+            domain: dom,
+            anchor_entity: ent,
+            node_paths: paths,
+            node_titles: titles,
+            shared_entities: shared_list,
+            draft_path,
+        });
+    }
+
+    // 2. Contradiction / supersession detection
+    let mut contradictions = Vec::new();
+    for i in 0..eligible.len() {
+        for j in (i + 1)..eligible.len() {
+            let a = eligible[i];
+            let b = eligible[j];
+            if a.cluster != b.cluster {
+                continue;
+            }
+            let set_a: HashSet<&String> = a.entities.iter().collect();
+            let shared: Vec<String> = b
+                .entities
+                .iter()
+                .filter(|e| set_a.contains(e))
+                .cloned()
+                .collect();
+            if shared.len() < 2 {
+                continue;
+            }
+            let a_has_neg = a.decisions.superseded > 0 || a.decisions.rejected > 0;
+            let b_has_neg = b.decisions.superseded > 0 || b.decisions.rejected > 0;
+            let both_active_beliefs = a.memory_type == "belief"
+                && b.memory_type == "belief"
+                && (a_has_neg || b_has_neg);
+            if both_active_beliefs && contradictions.len() < 12 {
+                contradictions.push(ContradictionAlert {
+                    domain: a.cluster.clone(),
+                    node_a: a.path.clone(),
+                    node_b: b.path.clone(),
+                    shared_entities: shared.into_iter().take(5).collect(),
+                    reason: "Overlapping entities with superseded/rejected decision markers".to_string(),
+                });
+            }
+        }
+    }
+
+    // 3. Honcho-style conclusion synthesis from belief/experience notes
+    let mut conclusions_synthesized = 0usize;
+    for n in &eligible {
+        let peer_match = n.peer.as_deref() == Some(target_peer.as_str())
+            || (target_peer == "user" && (n.role == "profile" || n.role == "principles" || n.memory_type == "belief"));
+        if !peer_match {
+            continue;
+        }
+        if let Some(doc) = snapshot.docs.get(&n.id) {
+            for line in doc.body.lines() {
+                let t = line.trim();
+                if t.starts_with("- [ACTIVE]") || t.starts_with("- **") {
+                    let clean = t.trim_start_matches("- ").trim();
+                    if clean.len() > 12 && clean.len() < 220 {
+                        if apply {
+                            let cat = if n.role == "profile" { "preference" } else { "belief" };
+                            let _ = upsert_conclusion(
+                                root,
+                                &target_peer,
+                                clean,
+                                cat,
+                                n.confidence,
+                                &[n.path.clone()],
+                            );
+                        }
+                        conclusions_synthesized += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if drafts_written > 0 {
+        let _ = sync_vault(root)?;
+    }
+
+    Ok(ReflectReport {
+        clusters_found: clusters.len(),
+        drafts_written,
+        conclusions_synthesized,
+        contradictions,
+        clusters,
+    })
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffPacket {
+    pub target_agent: String,
+    pub domain: Option<String>,
+    pub generated_at: String,
+    pub saved_path: Option<String>,
+    pub markdown: String,
+}
+
+pub fn handoff_vault(
+    root: &Path,
+    snapshot: &BrainSnapshot,
+    target_agent: Option<&str>,
+    domain: Option<&str>,
+    notes: Option<&str>,
+    max_tokens: usize,
+    save: bool,
+) -> Result<HandoffPacket, BrainError> {
+    let target = target_agent.unwrap_or("next-agent").trim();
+    let now = Utc::now().format("%Y-%m-%d %H:%M UTC").to_string();
+    let budget = max_tokens.clamp(400, 4000);
+    let ctx = compile_context(snapshot, domain, None, budget.saturating_sub(250), true, false);
+    let tasks = list_tasks(root).unwrap_or_default();
+    let open_tasks: Vec<_> = tasks
+        .into_iter()
+        .filter(|t| {
+            let st = t.status.to_ascii_lowercase();
+            st != "done" && st != "completed" && st != "cancelled"
+        })
+        .filter(|t| domain.map(|d| t.domain == d).unwrap_or(true))
+        .take(8)
+        .collect();
+    let receipts = list_recap(root, 7).unwrap_or_default();
+    let conclusions = list_conclusions(root, Some("user")).unwrap_or_default();
+
+    let mut md = String::new();
+    md.push_str(&format!(
+        "---\ntitle: Cross-Agent Handoff ({})\nupdated: {}\n---\n\n# Session Handoff -> `{}`\n> Generated: {} · Domain: `{}`\n\n",
+        target,
+        Utc::now().format("%Y-%m-%d"),
+        target,
+        now,
+        domain.unwrap_or("global")
+    ));
+
+    if let Some(n) = notes.map(str::trim).filter(|s| !s.is_empty()) {
+        md.push_str("## Handoff Notes\n");
+        md.push_str(n);
+        md.push_str("\n\n");
+    }
+
+    if !open_tasks.is_empty() {
+        md.push_str("## Open Tasks\n");
+        for t in &open_tasks {
+            md.push_str(&format!(
+                "- `{}` [{}] {} (domain: {}, rev: {})\n",
+                t.id, t.status, t.title, t.domain, t.revision
+            ));
+        }
+        md.push('\n');
+    }
+
+    if !conclusions.is_empty() {
+        md.push_str("## Active User Preferences\n");
+        for c in conclusions.iter().take(6) {
+            md.push_str(&format!("- [{} | {:.2}] {}\n", c.category, c.confidence, c.statement));
+        }
+        md.push('\n');
+    }
+
+    if !receipts.is_empty() {
+        md.push_str("## Recent Receipts (7d)\n");
+        for r in receipts.iter().take(4) {
+            md.push_str(&format!("- [{} / {}] {}\n", r.harness, r.created_at, r.summary));
+        }
+        md.push('\n');
+    }
+
+    md.push_str("## Compiled Vault Context\n");
+    md.push_str(&ctx.markdown);
+
+    let saved_path = if save {
+        let rel = "core/handoff.md";
+        let full = root.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&full, &md)?;
+        let _ = sync_vault(root)?;
+        let ev_id = format!("handoff-{}", Utc::now().format("%Y%m%d%H%M%S"));
+        let _ = submit_receipt(
+            root,
+            &ev_id,
+            "ohmybrain",
+            target,
+            &format!("Handoff packet compiled for {}", target),
+            &[rel.to_string()],
+        );
+        Some(rel.to_string())
+    } else {
+        None
+    };
+
+    Ok(HandoffPacket {
+        target_agent: target.to_string(),
+        domain: domain.map(String::from),
+        generated_at: now,
+        saved_path,
+        markdown: md,
+    })
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupFileEntry {
+    path: String,
+    size: u64,
+    sha256: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupManifest {
+    format: u32,
+    created_at: String,
+    vault: String,
+    file_count: usize,
+    files: Vec<BackupFileEntry>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupReport {
+    pub backup_dir: String,
+    pub manifest_path: String,
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub pruned: usize,
+}
+
+pub fn backup_vault(
+    root: &Path,
+    out_dir: Option<&Path>,
+    keep: usize,
+) -> Result<BackupReport, BrainError> {
+    let dest_root = out_dir
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join(".ohmybrain/backups"));
+    fs::create_dir_all(&dest_root)?;
+
+    let stamp = Utc::now().format("%Y%m%d-%H%M%S").to_string();
+    let final_name = format!("ohmybrain-backup-{}", stamp);
+    let staging_dir = dest_root.join(format!("{}.part", final_name));
+    let final_dir = dest_root.join(&final_name);
+    if staging_dir.exists() {
+        fs::remove_dir_all(&staging_dir)?;
+    }
+    fs::create_dir_all(&staging_dir)?;
+
+    let mut entries = Vec::new();
+    let mut total_bytes = 0u64;
+
+    for entry in WalkDir::new(root)
+        .into_iter()
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            !IGNORE_DIRS.iter().any(|d| *d == name)
+        })
+        .filter_map(Result::ok)
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(rel) = path.strip_prefix(root) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if rel_str.is_empty() {
+            continue;
+        }
+        let target_file = staging_dir.join(rel);
+        if let Some(parent) = target_file.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let bytes = fs::read(path)?;
+        let size = bytes.len() as u64;
+        total_bytes += size;
+        let sha256 = sha256_hex(&String::from_utf8_lossy(&bytes));
+        fs::write(&target_file, &bytes)?;
+        entries.push(BackupFileEntry {
+            path: rel_str,
+            size,
+            sha256,
+        });
+    }
+
+    let manifest = BackupManifest {
+        format: 1,
+        created_at: Utc::now().to_rfc3339(),
+        vault: root.to_string_lossy().into_owned(),
+        file_count: entries.len(),
+        files: entries,
+    };
+    let manifest_path = staging_dir.join("manifest.json");
+    let manifest_json = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| BrainError::Io(e.to_string()))?;
+    fs::write(&manifest_path, manifest_json)?;
+
+    if final_dir.exists() {
+        fs::remove_dir_all(&final_dir)?;
+    }
+    fs::rename(&staging_dir, &final_dir)?;
+
+    // Prune older backups beyond `keep`, always keeping at least 1.
+    let keep_n = keep.max(1);
+    let mut existing: Vec<PathBuf> = fs::read_dir(&dest_root)?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|s| s.to_str())
+                    .map(|n| n.starts_with("ohmybrain-backup-") && !n.ends_with(".part"))
+                    .unwrap_or(false)
+        })
+        .collect();
+    existing.sort();
+    let mut pruned = 0usize;
+    if existing.len() > keep_n {
+        let to_remove = existing.len() - keep_n;
+        for old_dir in existing.into_iter().take(to_remove) {
+            if fs::remove_dir_all(&old_dir).is_ok() {
+                pruned += 1;
+            }
+        }
+    }
+
+    Ok(BackupReport {
+        backup_dir: final_dir.to_string_lossy().into_owned(),
+        manifest_path: final_dir.join("manifest.json").to_string_lossy().into_owned(),
+        file_count: manifest.file_count,
+        total_bytes,
+        pruned,
     })
 }
